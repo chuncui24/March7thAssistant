@@ -383,6 +383,7 @@ class CurrencyWars:
         self._start_match_sent = False
         self._llm_last_logged = None
         self._llm_corpus_cache = None
+        self._llm_history: list[dict] = []
         self.supply_attempted: dict[int, tuple[int, int] | None] = {}
         self._reset_supply()
 
@@ -4589,7 +4590,34 @@ class CurrencyWars:
             })
         return self._llm_corpus_cache
 
-    def _llm_state(self, frame=None, *, extra=None):
+    def _llm_goal(self):
+        try:
+            return cw_llm.parse_session_goal(cw_llm.get_settings().goal)
+        except Exception:
+            return cw_llm.SessionGoal()
+
+    def _log_llm_goal(self, active_strategy=None):
+        goal = self._llm_goal()
+        if not goal.text:
+            return None
+        enabled = self._llm_enabled()
+        if enabled:
+            log.info(f"货币战争LLM会话目标：{goal.text}")
+            log.info(f"目标解析：{goal.summary()}")
+            for line in goal.adjustments:
+                log.info(f"  · 策略调整：{line}")
+        else:
+            log.warning("货币战争LLM目标已设置，但 LLM 叠加层未启用（检查 M7A_CW_LLM_* 配置），本次沿用内置策略")
+        try:
+            cw_llm.append_trace({
+                "event": "session_goal", "enabled": bool(enabled),
+                "strategy": active_strategy, "mode": self.mode, "goal": goal.as_dict(),
+            })
+        except Exception:
+            pass
+        return goal
+
+    def _llm_state(self, frame=None, *, extra=None, decision=None):
         state = {"mode": self.mode, "default_strategy": bool(self.default_strategy)}
         if frame is not None:
             for attr in ("choice", "stage"):
@@ -4646,6 +4674,46 @@ class CurrencyWars:
             state["inventory"] = list(self.a820_inventory)
         if self.a820_investments:
             state["investments"] = sorted(self.a820_investments)
+        goal = self._llm_goal()
+        if goal.text:
+            state["goal"] = goal.text
+            state["goal_plan"] = goal.as_dict()
+        catalog = {}
+        try:
+            catalog["investment_priority"] = cfg.get_value("currencywars_investment_priority", "strategy")
+        except Exception:
+            pass
+        if self.shop_catalog is not None:
+            try:
+                catalog["shop"] = {
+                    "stage": self.shop_catalog.stage,
+                    "offers": [offer.name for offer in self.shop_catalog.offers],
+                    "refresh_price": self.shop_catalog.refresh_price,
+                    "refreshes": self.shop_catalog.refreshes,
+                }
+            except Exception:
+                pass
+        uncollected = None
+        if frame is not None:
+            try:
+                uncollected = frame.__dict__.get("uncollected_investment_columns")
+            except Exception:
+                uncollected = None
+            if (uncollected is None and decision in ("investment", "choice")
+                    and (extra or {}).get("investment")):
+                try:
+                    uncollected = frame.uncollected_investment_columns
+                except Exception:
+                    uncollected = None
+        if uncollected is not None:
+            try:
+                catalog["uncollected_investment_columns"] = [int(index) + 1 for index in sorted(uncollected)]
+            except Exception:
+                pass
+        if catalog:
+            state["catalog"] = catalog
+        if self._llm_history:
+            state["history"] = [dict(entry) for entry in self._llm_history[-cw_llm.HISTORY_LIMIT:]]
         if extra:
             state.update(extra)
         return state
@@ -4654,26 +4722,60 @@ class CurrencyWars:
         try:
             if not cw_llm.is_enabled():
                 return None
+            payload_state = self._llm_state(frame, extra=state, decision=decision)
             advice = cw_llm.advise(
-                decision, state=self._llm_state(frame, extra=state), candidates=candidates,
+                decision, state=payload_state, candidates=candidates,
                 allowed=allowed, corpus=self._llm_corpus(),
             )
         except Exception as error:
             log.debug(f"货币战争LLM决策调用异常，沿用内置策略：{type(error).__name__}")
             return None
-        if advice:
-            summary = []
+        if advice is not None:
+            details = []
             for label, field in (("角色", "prefer_characters"), ("选择", "prefer_choices"),
                                  ("补给", "prefer_supplies"), ("光环", "prefer_halos"),
                                  ("星徽", "prefer_emblems"), ("装备", "prefer_equip")):
                 values = getattr(advice, field)
                 if values:
-                    summary.append(f"{label}={'/'.join(values[:4])}")
+                    details.append(f"{label}={'/'.join(values[:4])}")
+            if advice.plan:
+                details.append(f"计划：{advice.plan}")
+            if advice.explanation:
+                details.append(f"说明：{advice.explanation}")
+            if advice.reason:
+                details.append(f"理由：{advice.reason}")
             signature = (decision, advice)
-            if summary and self._llm_last_logged != signature:
+            if details and self._llm_last_logged != signature:
                 self._llm_last_logged = signature
-                reason = f"；理由：{advice.reason}" if advice.reason else ""
-                log.info(f"货币战争LLM叠加[{decision}]：{'，'.join(summary)}{reason}")
+                log.info(f"货币战争LLM叠加[{decision}]：{'，'.join(details)}")
+                preferences = {
+                    field: list(getattr(advice, field))
+                    for field in cw_llm.ADVICE_FIELDS if getattr(advice, field)
+                }
+                self._llm_history.append({
+                    "decision": decision,
+                    "stage": payload_state.get("stage") or payload_state.get("choice"),
+                    "preferences": preferences,
+                    "plan": advice.plan,
+                    "explanation": advice.explanation,
+                    "reason": advice.reason,
+                })
+                if len(self._llm_history) > cw_llm.HISTORY_LIMIT:
+                    del self._llm_history[:-cw_llm.HISTORY_LIMIT]
+                snapshot = {
+                    key: payload_state.get(key)
+                    for key in ("stage", "choice", "gold", "hp", "level", "goal",
+                                "catalog", "investments")
+                    if payload_state.get(key) is not None
+                }
+                try:
+                    cw_llm.append_trace({
+                        "event": "advice", "decision": decision,
+                        "advice": advice.as_dict(), "state": snapshot,
+                        "candidates": candidates,
+                    })
+                except Exception:
+                    pass
         return advice
 
     def _llm_preferred_halos(self, frame, allowed, base_halos, *, target=None, score_fn=None):
@@ -7248,6 +7350,7 @@ class CurrencyWars:
         self._battle_entry_stage = None
         self._escaped_pages.clear()
         self._llm_last_logged = None
+        self._llm_history.clear()
 
     @staticmethod
     def _inmatch_guide_enabled():
@@ -7657,6 +7760,7 @@ class CurrencyWars:
         self.result = None
         self.screenshot = None
         self.mode = mode
+        self._log_llm_goal(active_strategy)
         # 直接接管局内页面时先用配置读棋盘，续局菜单显示的才是该局模式。
         self.mode_confirmed = False
         matches = 0

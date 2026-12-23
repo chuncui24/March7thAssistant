@@ -122,7 +122,7 @@ class CurrencyWarsLlmTests(unittest.TestCase):
         self.assertEqual(settings.model, "file-model")
         self.assertEqual(settings.goal, "冲分\n第二行")
         self.assertEqual(settings.timeout, cw_llm.DEFAULT_TIMEOUT)
-        self.assertEqual(settings.max_tokens, 2000)
+        self.assertEqual(settings.max_tokens, cw_llm.MAX_TOKENS_LIMIT)
 
         os.environ["M7A_CW_LLM_MODEL"] = "env-model"
         os.environ["M7A_CW_LLM_ENABLED"] = "0"
@@ -144,7 +144,7 @@ class CurrencyWarsLlmTests(unittest.TestCase):
         )
         expected = (
             ("timeout", 2.0),
-            ("timeout", 30.0),
+            ("timeout", cw_llm.MAX_TIMEOUT),
             ("timeout", cw_llm.DEFAULT_TIMEOUT),
             ("timeout", cw_llm.DEFAULT_TIMEOUT),
             ("max_tokens", 64),
@@ -364,7 +364,7 @@ class CurrencyWarsLlmTests(unittest.TestCase):
         payload = args[1]
         self.assertEqual(payload["model"], "test-model")
         self.assertEqual(payload["temperature"], 0.1)
-        self.assertEqual(payload["max_tokens"], 400)
+        self.assertEqual(payload["max_tokens"], cw_llm.DEFAULT_MAX_TOKENS)
         self.assertIs(payload["stream"], False)
         self.assertEqual([m["role"] for m in payload["messages"]], ["system", "user"])
         self.assertEqual(payload["messages"][0]["content"], cw_llm.SYSTEM_PROMPT)
@@ -550,6 +550,221 @@ class CurrencyWarsLlmTests(unittest.TestCase):
         first_choice = (0, 0, 0, strategy.Offer("花火", 2, (0, 0), 0))
         second_choice = (99, 99, 99, strategy.Offer("星期日", 2, (0, 0), 0))
         self.assertGreater(key(first_choice), key(second_choice))
+
+
+    def test_normalize_and_validate_goal(self):
+        self.assertEqual(cw_llm.normalize_goal(None), "")
+        self.assertEqual(cw_llm.normalize_goal("  集图鉴\n\t优先  "), "集图鉴 优先")
+        self.assertNotIn(SECRET, cw_llm.normalize_goal(f"优先 {SECRET}"))
+        self.assertEqual(cw_llm.validate_goal_input("  集图鉴  "), "集图鉴")
+        self.assertNotIn(SECRET, cw_llm.validate_goal_input(f"存钱 {SECRET}"))
+        for bad in ("", "   ", "\x01", "a\x7fb", "x" * (cw_llm.GOAL_LIMIT + 1)):
+            with self.subTest(bad=bad[:10]):
+                with self.assertRaises(ValueError):
+                    cw_llm.validate_goal_input(bad)
+
+    def test_parse_session_goal(self):
+        empty = cw_llm.parse_session_goal(None)
+        self.assertEqual(empty.text, "")
+        self.assertEqual(empty.summary(), "未设置额外目标，沿用内置策略")
+        self.assertFalse(empty.adjustments)
+
+        goal = cw_llm.parse_session_goal("集图鉴优先补未收录，存钱别乱花，优先知更鸟和花火，遇到连击概念股也要拿")
+        self.assertIn("catalog", goal.tags)
+        self.assertIn("economy", goal.tags)
+        self.assertIn("save_interest", goal.constraints)
+        self.assertIn("catalog_first", goal.constraints)
+        self.assertEqual(goal.prefer_characters, ("知更鸟", "花火"))
+        self.assertEqual(goal.prefer_choices, ("连击概念股",))
+        self.assertIn(cw_llm._TAG_ADJUSTMENTS["catalog"], goal.adjustments)
+        self.assertIn(cw_llm._CONSTRAINT_ADJUSTMENTS["save_interest"], goal.adjustments)
+        summary = goal.summary()
+        self.assertIn("图鉴收集", summary)
+        self.assertIn("偏好角色=知更鸟/花火", summary)
+        data = goal.as_dict()
+        self.assertEqual(data["prefer_choices"], ["连击概念股"])
+        self.assertEqual(data["adjustments"], list(goal.adjustments))
+
+        free = cw_llm.parse_session_goal("随便打打别翻车")
+        self.assertEqual(free.text, "随便打打别翻车")
+        self.assertEqual(free.tags, ())
+        self.assertEqual(free.constraints, ())
+        self.assertEqual(free.adjustments, ("将目标作为自由文本交给 LLM 理解，仅用于候选排序偏好",))
+        self.assertIn("自由文本目标", free.summary())
+
+        self.assertEqual(cw_llm._extract_names("知更鸟花火", cw_llm._CHARACTER_NAMES), ("知更鸟", "花火"))
+        self.assertEqual(cw_llm._extract_names("花火花火", ("花火花火", "花火")), ("花火花火",))
+
+    def test_parse_advice_plan_explanation_and_as_dict(self):
+        allowed = {"prefer_choices": ("选项A",)}
+        advice = cw_llm.parse_advice({
+            "prefer_choices": ["选项A"],
+            "plan": f"  先拿 A\n  {SECRET}  ",
+            "explanation": ["买下选项A", "再存钱"],
+            "reason": "安全优先",
+        }, allowed, api_key=SECRET)
+        self.assertTrue(advice)
+        self.assertNotIn(SECRET, advice.plan)
+        self.assertEqual(advice.explanation, "买下选项A；再存钱")
+        self.assertEqual(advice.reason, "安全优先")
+        data = advice.as_dict()
+        self.assertEqual(data["plan"], advice.plan)
+        self.assertEqual(data["explanation"], advice.explanation)
+        self.assertEqual(data["reason"], "安全优先")
+
+        only_plan = cw_llm.parse_advice({
+            "plan": "长" * (cw_llm.PLAN_LIMIT + 20),
+            "explanation": "长" * (cw_llm.EXPLANATION_LIMIT + 20),
+            "reason": 123,
+        }, allowed)
+        self.assertFalse(only_plan)
+        self.assertEqual(len(only_plan.plan), cw_llm.PLAN_LIMIT)
+        self.assertEqual(len(only_plan.explanation), cw_llm.EXPLANATION_LIMIT)
+        self.assertEqual(only_plan.reason, "")
+
+    def test_advise_payload_includes_goal_plan_and_cache_key(self):
+        self._enable(M7A_CW_LLM_GOAL="集图鉴优先，花火优先")
+        candidates = ["花火", "星期日"]
+        allowed = {"prefer_choices": ("花火", "星期日")}
+        response = self._response(
+            '{"prefer_choices":["花火"],"plan":"先拿花火","explanation":"未收录图鉴优先"}'
+        )
+        with patch.object(cw_llm, "_http_post_json", return_value=response) as post:
+            first = cw_llm.advise("choice", state={"stage": "1-1"}, candidates=candidates, allowed=allowed)
+            self.assertEqual(first.prefer_choices, ("花火",))
+            self.assertEqual(first.plan, "先拿花火")
+            self.assertEqual(first.explanation, "未收录图鉴优先")
+            user_data = json.loads(post.call_args.args[1]["messages"][1]["content"])
+            self.assertEqual(user_data["goal"], "集图鉴优先，花火优先")
+            self.assertIn("catalog", user_data["goal_plan"]["tags"])
+            self.assertIn("花火", user_data["goal_plan"]["prefer_characters"])
+            self.assertTrue(any("安全" in rule for rule in user_data["rules"]))
+
+            os.environ["M7A_CW_LLM_GOAL"] = "先保利息稳血"
+            second = cw_llm.advise("choice", state={"stage": "1-1"}, candidates=candidates, allowed=allowed)
+            self.assertIsNotNone(second)
+            self.assertEqual(post.call_count, 2)
+            payload = json.loads(post.call_args.args[1]["messages"][1]["content"])
+            self.assertEqual(payload["goal"], "先保利息稳血")
+            self.assertIn("survival", payload["goal_plan"]["tags"])
+
+    def test_trace_sanitize_and_append_jsonl(self):
+        self.assertIsNone(cw_llm.trace_path())
+        sanitized = cw_llm.sanitize_trace({"event": f"x {SECRET}", "items": list(range(30))}, api_key=SECRET)
+        self.assertNotIn(SECRET, sanitized["event"])
+        self.assertIn("***", sanitized["event"])
+        self.assertEqual(len(sanitized["items"]), cw_llm.TRACE_LIST_LIMIT)
+        self.assertEqual(cw_llm.sanitize_trace("a\n b"), "a b")
+
+        trace_file = Path(self._tmp.name) / "trace.jsonl"
+        os.environ["M7A_CW_LLM_TRACE_FILE"] = str(trace_file)
+        self.assertEqual(cw_llm.trace_path(), trace_file)
+        written = cw_llm.append_trace({
+            "event": "advice",
+            "secret": SECRET,
+            "nested": {"list": [SECRET, "ok"]},
+            "long": "长" * 500,
+        }, api_key=SECRET)
+        self.assertNotIn(SECRET, json.dumps(written, ensure_ascii=False))
+        self.assertIn("ts", written)
+        self.assertEqual(len(written["long"]), cw_llm.TRACE_TEXT_LIMIT)
+        lines = trace_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        stored = json.loads(lines[0])
+        self.assertEqual(stored["event"], "advice")
+        self.assertNotIn(SECRET, lines[0])
+
+        os.environ.pop("M7A_CW_LLM_TRACE_FILE")
+        os.environ["M7A_CW_LLM_TRACE"] = "1"
+        with patch("utils.paths.logs_dir", return_value=self._tmp.name):
+            self.assertEqual(cw_llm.trace_path(), Path(self._tmp.name) / cw_llm.TRACE_FILE_NAME)
+        os.environ["M7A_CW_LLM_TRACE"] = "0"
+        self.assertIsNone(cw_llm.trace_path())
+
+    def test_chat_session_goal_flows(self):
+        def run(inputs, *, current=""):
+            pending = list(inputs)
+            prompts = []
+            output = []
+
+            def fake_input(prompt=""):
+                prompts.append(prompt)
+                if not pending:
+                    raise EOFError
+                value = pending.pop(0)
+                if isinstance(value, BaseException):
+                    raise value
+                return value
+
+            result = cw_llm.chat_session_goal(
+                input_fn=fake_input, print_fn=output.append, current_goal=current,
+            )
+            return result, prompts, "\n".join(output)
+
+        result, prompts, text = run(["集图鉴优先", ""])
+        self.assertEqual(result, "集图鉴优先")
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("目标解析", text)
+        self.assertIn("· 策略调整", text)
+        self.assertIn("不改变硬性安全规则", text)
+
+        self.assertIsNone(run(["q"])[0])
+        self.assertIsNone(run(["集图鉴优先", "n"])[0])
+        result, _, text = run([""], current="存钱优先")
+        self.assertEqual(result, "存钱优先")
+        self.assertIn("沿用当前目标", text)
+        result, _, text = run([""])
+        self.assertEqual(result, "")
+        self.assertIn("沿用内置策略", text)
+        result, _, text = run(["bad\x01goal"], current="稳血")
+        self.assertEqual(result, "稳血")
+        self.assertIn("目标无效", text)
+        self.assertIsNone(run([EOFError()])[0])
+        self.assertIsNone(run(["集图鉴优先", EOFError()])[0])
+
+    def test_thinking_and_reasoning_effort_payload_and_cache(self):
+        self._enable(M7A_CW_LLM_THINKING="off", M7A_CW_LLM_REASONING_EFFORT="none")
+        settings = cw_llm.get_settings()
+        self.assertEqual(settings.thinking, "disabled")
+        self.assertEqual(settings.reasoning_effort, "none")
+
+        candidates = ["花火"]
+        allowed = {"prefer_choices": ("花火",)}
+        response = self._response('{"prefer_choices":["花火"]}')
+        with patch.object(cw_llm, "_http_post_json", return_value=response) as post:
+            first = cw_llm.advise("choice", state={"stage": "1-1"}, candidates=candidates, allowed=allowed)
+            self.assertEqual(first.prefer_choices, ("花火",))
+            body = post.call_args.args[1]
+            self.assertEqual(body["thinking"], {"type": "disabled"})
+            self.assertEqual(body["reasoning_effort"], "none")
+
+            os.environ["M7A_CW_LLM_THINKING"] = "on"
+            os.environ["M7A_CW_LLM_REASONING_EFFORT"] = "invalid_level"
+            second = cw_llm.advise("choice", state={"stage": "1-1"}, candidates=candidates, allowed=allowed)
+            self.assertIsNotNone(second)
+            self.assertEqual(post.call_count, 2)
+            body2 = post.call_args.args[1]
+            self.assertEqual(body2["thinking"], {"type": "enabled"})
+            self.assertNotIn("reasoning_effort", body2)
+
+    def test_extract_content_reports_reasoning_token_exhaustion(self):
+        exhausted = {
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"content": "", "reasoning_content": "先分析一下候选..."},
+            }]
+        }
+        with self.assertRaisesRegex(ValueError, "reasoning_content 耗尽 max_tokens"):
+            cw_llm._extract_content(exhausted)
+
+        reasoning_only = {
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": "", "reasoning_content": "只返回了思考"},
+            }]
+        }
+        with self.assertRaisesRegex(ValueError, "仅返回 reasoning_content"):
+            cw_llm._extract_content(reasoning_only)
 
 
 if __name__ == "__main__":
