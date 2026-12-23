@@ -14,7 +14,7 @@ import re
 import threading
 import time
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,13 @@ MAX_TOKENS_LIMIT = 8192
 DEFAULT_MIN_INTERVAL = 8.0
 DEFAULT_COOLDOWN = 30.0
 DEFAULT_CACHE_TTL = 45.0
+MAX_GOLD_FLOOR = 50
+MAX_LLM_SHOP_REFRESHES_PER_STAGE = 4
+MAX_LLM_EXP_BUYS_PER_STAGE = 4
+MAX_LLM_HALO_REFRESHES = 10
+OUTCOME_LIMIT = 8
+ECONOMY_MODES = frozenset({"save", "balanced", "roll", "level"})
+PLAN_PHASES = frozenset({"early", "mid", "late", "endgame"})
 
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, "Advice"]] = {}
@@ -57,11 +64,19 @@ _ENV_CACHE: dict[str, tuple[int, int, tuple[tuple[str, str], ...]]] = {}
 _NOW = time.monotonic
 
 SYSTEM_PROMPT = """你是《崩坏：星穹铁道》货币战争模式的辅助决策器。
-根据用户给出的当前状态、可见候选列表和策略语料，给出“叠加在现有策略之上的优先顺序”。
-你只做排序建议，不执行操作，不创造候选列表之外的名称，不给出绕过安全规则的选项。
+根据用户给出的当前状态、跨步计划（plan_state）、可见候选列表和策略语料，给出“叠加在现有策略之上的优先顺序与受限宏观建议”。
+你只做建议，不执行操作，不创造候选列表之外的名称，不给出绕过安全规则或硬性上限的选项。
 只输出一个严格 JSON 对象，不要输出 Markdown 或解释文字。
-字段固定为：
+基础字段为：
 {"prefer_characters":[],"prefer_choices":[],"prefer_supplies":[],"prefer_halos":[],"prefer_emblems":[],"prefer_equip":[],"plan":"","explanation":"","reason":""}
+可选的受限宏观字段（仅在对应场景需要调整时提供，否则省略或设为 null）：
+- shop_refresh: true/false（是否刷新商店）
+- buy_exp: true/false（是否购买经验）
+- gold_floor: 0~50 的整数（保留金币下限）
+- sell_bench: 字符串数组（仅可从 allowed.sell_bench 中按优先出售顺序选择）
+- halo_refresh: true/false（是否继续刷新主角光环）
+- halo_refresh_limit: 0~10 的整数（本轮光环最多刷新次数，不会超过硬上限）
+- economy_mode: "save"|"balanced"|"roll"|"level"
 每个偏好字段都是按优先级从高到低的字符串数组，只能从对应的可见候选中选择。
 没有偏好时返回空数组。
 plan 用一句话说明本步计划或策略调整（不超过80字）；
@@ -101,15 +116,48 @@ class Advice:
     plan: str = ""
     explanation: str = ""
     reason: str = ""
+    shop_refresh: bool | None = None
+    buy_exp: bool | None = None
+    gold_floor: int | None = None
+    sell_bench: tuple[str, ...] = ()
+    halo_refresh: bool | None = None
+    halo_refresh_limit: int | None = None
+    economy_mode: str = ""
 
     def __bool__(self) -> bool:
         return any(getattr(self, field) for field in ADVICE_FIELDS)
 
+    @property
+    def has_macro(self) -> bool:
+        return any((
+            self.shop_refresh is not None,
+            self.buy_exp is not None,
+            self.gold_floor is not None,
+            bool(self.sell_bench),
+            self.halo_refresh is not None,
+            self.halo_refresh_limit is not None,
+            bool(self.economy_mode),
+        ))
+
     def as_dict(self) -> dict[str, Any]:
-        data = {field: list(getattr(self, field)) for field in ADVICE_FIELDS}
+        data: dict[str, Any] = {field: list(getattr(self, field)) for field in ADVICE_FIELDS}
         data["plan"] = self.plan
         data["explanation"] = self.explanation
         data["reason"] = self.reason
+        if self.shop_refresh is not None:
+            data["shop_refresh"] = self.shop_refresh
+        if self.buy_exp is not None:
+            data["buy_exp"] = self.buy_exp
+        if self.gold_floor is not None:
+            data["gold_floor"] = self.gold_floor
+        if self.sell_bench:
+            data["sell_bench"] = list(self.sell_bench)
+        if self.halo_refresh is not None:
+            data["halo_refresh"] = self.halo_refresh
+        if self.halo_refresh_limit is not None:
+            data["halo_refresh_limit"] = self.halo_refresh_limit
+        if self.economy_mode:
+            data["economy_mode"] = self.economy_mode
         return data
 
 
@@ -139,18 +187,21 @@ _TAG_KEYWORDS = (
     ("economy", ("利息", "存钱", "攒钱", "经济", "省钱", "金币")),
     ("survival", ("稳", "生存", "保血", "苟", "别死", "血量", "生命值", "容错")),
     ("tempo", ("冲分", "连胜", "速攻", "激进", "进攻", "快节奏", "提速", "上分")),
+    ("bond", ("羁绊", "阵营", "链路", "凑齐")),
 )
 _TAG_LABELS = {
     "catalog": "图鉴收集",
     "economy": "经济运营",
     "survival": "稳健生存",
     "tempo": "提速冲分",
+    "bond": "羁绊链路",
 }
 _TAG_ADJUSTMENTS = {
     "catalog": "遇到未收录图鉴项时优先考虑（仍需通过原有安全过滤）",
     "economy": "注意金币运营与利息阈值，控制刷新和消费节奏",
     "survival": "优先维持小队生命值与阵容容错",
     "tempo": "在阵容允许时偏向即时战力和提速",
+    "bond": "优先朝目标羁绊/阵营凑齐方向排序（仍需遵守安全过滤）",
 }
 _CONSTRAINT_KEYWORDS = (
     ("save_interest", ("利息", "存钱", "攒钱", "存金币", "别乱花", "少花", "省钱", "留钱")),
@@ -177,18 +228,40 @@ _GOAL_CHOICE_NAMES = tuple(sorted({
 }, key=lambda name: (-len(name), name)))
 
 
+def _known_bond_names() -> tuple[str, ...]:
+    names: set[str] = {
+        "幻月游戏", "奇兽花园", "仙舟舰队", "开拓银轨", "星核猎手",
+        "银河学者", "公司员工", "匹诺康尼", "黑塔空间站", "贝洛伯格",
+        "量子共振", "持续伤害", "双龙吟", "黄金裔", "昼之半神", "夜之半神",
+    }
+    for lineup in strategy.LINEUPS.values():
+        dragon = getattr(lineup, "dragon_bond", None)
+        if isinstance(dragon, str) and len(dragon) >= 3:
+            names.add(dragon)
+        for emblem in getattr(lineup, "emblems", ()):
+            if isinstance(emblem, str):
+                base = emblem[:-2] if emblem.endswith("星徽") else emblem
+                if len(base) >= 3:
+                    names.add(base)
+    return tuple(sorted(names, key=lambda name: (-len(name), name)))
+
+
+_BOND_NAMES = _known_bond_names()
+
+
 @dataclass(frozen=True)
 class SessionGoal:
-    """运行前用户目标的结构化解析，仅用于偏向候选排序与解释说明。"""
+    """运行前用户目标的结构化解析，用于偏向候选排序、跨步计划与解释说明。"""
     text: str = ""
     tags: tuple[str, ...] = ()
     prefer_characters: tuple[str, ...] = ()
     prefer_choices: tuple[str, ...] = ()
+    prefer_bonds: tuple[str, ...] = ()
     constraints: tuple[str, ...] = ()
     adjustments: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "text": self.text,
             "tags": list(self.tags),
             "prefer_characters": list(self.prefer_characters),
@@ -196,6 +269,9 @@ class SessionGoal:
             "constraints": list(self.constraints),
             "adjustments": list(self.adjustments),
         }
+        if self.prefer_bonds:
+            data["prefer_bonds"] = list(self.prefer_bonds)
+        return data
 
     def summary(self) -> str:
         if not self.text:
@@ -203,6 +279,8 @@ class SessionGoal:
         parts = []
         if self.tags:
             parts.append("标签=" + "/".join(_TAG_LABELS.get(tag, tag) for tag in self.tags))
+        if self.prefer_bonds:
+            parts.append("偏好羁绊=" + "/".join(self.prefer_bonds))
         if self.prefer_characters:
             parts.append("偏好角色=" + "/".join(self.prefer_characters))
         if self.prefer_choices:
@@ -212,6 +290,128 @@ class SessionGoal:
         if not parts:
             parts.append("自由文本目标")
         return "；".join(parts)
+
+
+@dataclass
+class PlanState:
+    """单局跨步计划状态，随决策推进更新，在开新局时重置。"""
+    goal: str = ""
+    prefer_bonds: tuple[str, ...] = ()
+    phase: str = "early"
+    economy_mode: str = "balanced"
+    gold_floor: int | None = None
+    target_halos: tuple[str, ...] = ()
+    active_plan: str = ""
+    shop_refreshes_used: int = 0
+    exp_buys_used: int = 0
+    bench_sells_used: int = 0
+    halo_refreshes_used: int = 0
+    last_stage: str = ""
+    recent_outcomes: list[dict[str, Any]] = field(default_factory=list)
+
+    @staticmethod
+    def infer_phase(stage: Any, *, mode: Any = None) -> str:
+        text = str(stage or "").strip()
+        match = re.match(r"^(\d+)-(\d+)", text)
+        if not match:
+            return "early"
+        plane, node = int(match.group(1)), int(match.group(2))
+        if plane <= 1:
+            return "early"
+        if plane == 2:
+            return "mid"
+        mode_text = str(mode or "").strip().lower()
+        if plane == 3:
+            if (mode_text == "overclock" and node >= 5) or node >= 6:
+                return "endgame"
+            return "late"
+        return "endgame"
+
+    def reset(self) -> None:
+        self.goal = ""
+        self.prefer_bonds = ()
+        self.phase = "early"
+        self.economy_mode = "balanced"
+        self.gold_floor = None
+        self.target_halos = ()
+        self.active_plan = ""
+        self.shop_refreshes_used = 0
+        self.exp_buys_used = 0
+        self.bench_sells_used = 0
+        self.halo_refreshes_used = 0
+        self.last_stage = ""
+        self.recent_outcomes.clear()
+
+    def seed_goal(self, goal: SessionGoal) -> None:
+        self.goal = goal.text
+        self.prefer_bonds = goal.prefer_bonds
+        if "save_interest" in goal.constraints and self.economy_mode == "balanced":
+            self.economy_mode = "save"
+
+    def sync_stage(self, stage: Any, *, mode: Any = None) -> None:
+        text = str(stage or "").strip()
+        if not text:
+            return
+        self.phase = self.infer_phase(text, mode=mode)
+        if text != self.last_stage:
+            self.last_stage = text
+            self.shop_refreshes_used = 0
+            self.exp_buys_used = 0
+
+    def apply_advice(self, advice: Advice, *, stage: Any = None, mode: Any = None) -> None:
+        if stage:
+            self.sync_stage(stage, mode=mode)
+        if advice.plan:
+            self.active_plan = advice.plan[:PLAN_LIMIT]
+        if advice.economy_mode in ECONOMY_MODES:
+            self.economy_mode = advice.economy_mode
+        if advice.gold_floor is not None:
+            self.gold_floor = max(0, min(MAX_GOLD_FLOOR, int(advice.gold_floor)))
+        if advice.prefer_halos:
+            self.target_halos = merge_preferences(advice.prefer_halos, self.target_halos)[:FIELD_LIMIT]
+
+    def record_outcome(self, action: str, *, stage: Any = None, mode: Any = None,
+                       detail: str = "", ok: bool = True) -> None:
+        if stage:
+            self.sync_stage(stage, mode=mode)
+        entry: dict[str, Any] = {
+            "action": _clean_text_field(action, 40),
+            "ok": bool(ok),
+        }
+        if stage:
+            entry["stage"] = _clean_text_field(str(stage), 20)
+        if detail:
+            entry["detail"] = _clean_text_field(detail, 120)
+        self.recent_outcomes.append(entry)
+        if len(self.recent_outcomes) > OUTCOME_LIMIT:
+            del self.recent_outcomes[:-OUTCOME_LIMIT]
+
+    def as_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "phase": self.phase,
+            "economy_mode": self.economy_mode,
+            "counters": {
+                "shop_refreshes": self.shop_refreshes_used,
+                "exp_buys": self.exp_buys_used,
+                "bench_sells": self.bench_sells_used,
+                "halo_refreshes": self.halo_refreshes_used,
+            },
+        }
+        if self.goal:
+            data["goal"] = self.goal
+        if self.prefer_bonds:
+            data["prefer_bonds"] = list(self.prefer_bonds)
+        if self.gold_floor is not None:
+            data["gold_floor"] = self.gold_floor
+        if self.target_halos:
+            data["target_halos"] = list(self.target_halos)
+        if self.active_plan:
+            data["active_plan"] = self.active_plan
+        if self.last_stage:
+            data["stage"] = self.last_stage
+        if self.recent_outcomes:
+            data["recent_outcomes"] = [dict(item) for item in self.recent_outcomes[-OUTCOME_LIMIT:]]
+        return data
 
 
 def _known_character_names() -> tuple[str, ...]:
@@ -275,12 +475,16 @@ def parse_session_goal(text: Any) -> SessionGoal:
     cleaned = normalize_goal(text)
     if not cleaned:
         return SessionGoal()
-    tags = tuple(tag for tag, keywords in _TAG_KEYWORDS if any(word in cleaned for word in keywords))
+    tags_list = [tag for tag, keywords in _TAG_KEYWORDS if any(word in cleaned for word in keywords)]
     constraints = tuple(
         name for name, keywords in _CONSTRAINT_KEYWORDS if any(word in cleaned for word in keywords)
     )
     characters = _extract_names(cleaned, _CHARACTER_NAMES)
     choices = _extract_names(cleaned, _GOAL_CHOICE_NAMES)
+    bonds = _extract_names(cleaned, _BOND_NAMES)
+    if bonds and "bond" not in tags_list:
+        tags_list.append("bond")
+    tags = tuple(tags_list)
     adjustments: list[str] = []
     for tag in tags:
         note = _TAG_ADJUSTMENTS[tag]
@@ -297,6 +501,7 @@ def parse_session_goal(text: Any) -> SessionGoal:
         tags=tags,
         prefer_characters=characters,
         prefer_choices=choices,
+        prefer_bonds=bonds,
         constraints=constraints,
         adjustments=tuple(adjustments),
     )
@@ -639,7 +844,10 @@ def _normalize_allowed(allowed, candidates: list[dict[str, Any]]) -> dict[str, t
     if allowed is None:
         return {"prefer_choices": names}
     result: dict[str, tuple[str, ...]] = {}
-    for field in ADVICE_FIELDS:
+    fields = list(ADVICE_FIELDS)
+    if isinstance(allowed, dict) and "sell_bench" in allowed:
+        fields.append("sell_bench")
+    for field in fields:
         raw = allowed.get(field) if isinstance(allowed, dict) else None
         if raw is None:
             result[field] = ()
@@ -662,33 +870,67 @@ def _clean_text_field(value: Any, limit: int, api_key: str = "") -> str:
     return re.sub(r"\s+", " ", redact(value, api_key)).strip()[:limit]
 
 
+def _parse_optional_bool(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _parse_optional_int(value: Any, low: int, high: int) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return max(low, min(high, value))
+
+
+def _parse_economy_mode(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    mode = value.strip().lower()
+    return mode if mode in ECONOMY_MODES else ""
+
+
+def _parse_name_list(raw: Any, allowed_names: tuple[str, ...] | None) -> tuple[str, ...]:
+    values: list[str] = []
+    if isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, str):
+                continue
+            name = entry.strip()
+            if not name or len(name) > 60 or "\n" in name or "\r" in name:
+                continue
+            if allowed_names is not None and name not in allowed_names:
+                continue
+            if name not in values:
+                values.append(name)
+            if len(values) >= FIELD_LIMIT:
+                break
+    return tuple(values)
+
+
 def parse_advice(payload: Any, allowed: dict[str, tuple[str, ...]] | None = None, *,
                  api_key: str = "") -> Advice:
     if not isinstance(payload, dict):
         raise ValueError("根节点不是 JSON 对象")
     result: dict[str, tuple[str, ...]] = {}
     for field in ADVICE_FIELDS:
-        raw = payload.get(field)
         allowed_names = allowed.get(field, ()) if isinstance(allowed, dict) else None
-        values: list[str] = []
-        if isinstance(raw, list):
-            for entry in raw:
-                if not isinstance(entry, str):
-                    continue
-                name = entry.strip()
-                if not name or len(name) > 60 or "\n" in name or "\r" in name:
-                    continue
-                if allowed_names is not None and name not in allowed_names:
-                    continue
-                if name not in values:
-                    values.append(name)
-                if len(values) >= FIELD_LIMIT:
-                    break
-        result[field] = tuple(values)
+        result[field] = _parse_name_list(payload.get(field), allowed_names)
+    sell_allowed = allowed.get("sell_bench", ()) if isinstance(allowed, dict) else None
+    sell_bench = _parse_name_list(payload.get("sell_bench"), sell_allowed)
     plan = _clean_text_field(payload.get("plan", ""), PLAN_LIMIT, api_key)
     explanation = _clean_text_field(payload.get("explanation", ""), EXPLANATION_LIMIT, api_key)
     reason = _clean_text_field(payload.get("reason", ""), REASON_LIMIT, api_key)
-    return Advice(plan=plan, explanation=explanation, reason=reason, **result)
+    return Advice(
+        plan=plan,
+        explanation=explanation,
+        reason=reason,
+        shop_refresh=_parse_optional_bool(payload.get("shop_refresh")),
+        buy_exp=_parse_optional_bool(payload.get("buy_exp")),
+        gold_floor=_parse_optional_int(payload.get("gold_floor"), 0, MAX_GOLD_FLOOR),
+        sell_bench=sell_bench,
+        halo_refresh=_parse_optional_bool(payload.get("halo_refresh")),
+        halo_refresh_limit=_parse_optional_int(payload.get("halo_refresh_limit"), 0, MAX_LLM_HALO_REFRESHES),
+        economy_mode=_parse_economy_mode(payload.get("economy_mode")),
+        **result,
+    )
 
 
 def _extract_content(response: Any) -> str:
@@ -766,9 +1008,10 @@ def _build_payload(decision: str, state: dict[str, Any], candidates: list[dict[s
         "rules": [
             "只能返回 allowed 中对应字段出现的候选名称。",
             "prefer_choices 用于投资/环境/综合选择；prefer_characters 用于招募、商店和主角；"
-            "prefer_supplies 用于补给与装备物品；prefer_halos 用于主角光环；prefer_emblems 用于星徽。",
-            "已有安全过滤和禁用规则不可被覆盖，不要推荐不在候选中的名称。",
-            "plan 说明本步策略调整，explanation 说明具体操作或排序依据；两者只用于解释和偏好排序，不得推翻安全过滤或宏观策略。",
+            "prefer_supplies 用于补给与装备物品；prefer_halos 用于主角光环；prefer_emblems 用于星徽；sell_bench 用于可安全出售备战席排序。",
+            "已有安全过滤、金币预算和刷新硬上限不可被覆盖，不要推荐不在候选中的名称。",
+            "受限宏观字段（shop_refresh/buy_exp/gold_floor/sell_bench/halo_refresh/halo_refresh_limit/economy_mode）仅在需要调整时填写，最终执行仍受硬安全规则约束。",
+            "plan 说明本步策略调整，explanation 说明具体操作或排序依据；plan_state 记录跨步计划与近期执行结果。",
             "goal_plan 是用户运行前输入目标的结构化解析；与安全规则冲突时以安全规则和 allowed 可见候选为准。",
         ],
     }
@@ -804,8 +1047,12 @@ def advise(decision: str, *, state: dict[str, Any] | None, candidates,
     if not any(allowed_map.values()):
         return None
     corpus_data = corpus if corpus is not None else build_corpus()
+    cache_state = {
+        k: v for k, v in (state or {}).items()
+        if k not in ("history", "plan_state")
+    }
     key_source = json.dumps(
-        {"decision": decision, "state": state or {}, "candidates": normalized,
+        {"decision": decision, "state": cache_state, "candidates": normalized,
          "allowed": allowed_map, "model": settings.model, "goal": settings.goal,
          "thinking": settings.thinking, "reasoning_effort": settings.reasoning_effort},
         ensure_ascii=False, sort_keys=True, default=str,

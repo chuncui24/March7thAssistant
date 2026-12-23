@@ -639,9 +639,15 @@ def test_shop_passes_preferred_names_and_skips_llm_on_default_strategy(war):
 def test_reset_match_state_clears_llm_tracking(war):
     war.war._llm_last_logged = ("shop", cw_llm.Advice(reason="x"))
     war.war._llm_history = [{"decision": "shop"}]
+    war.war._llm_plan.goal = "凑5幻月游戏"
+    war.war._llm_plan.gold_floor = 20
+    war.war._llm_plan.record_outcome("shop_refresh", stage="2-1")
     war.war._reset_match_state()
     assert war.war._llm_last_logged is None
     assert war.war._llm_history == []
+    assert war.war._llm_plan.goal == ""
+    assert war.war._llm_plan.gold_floor is None
+    assert war.war._llm_plan.recent_outcomes == []
 
 
 def test_start_logs_llm_goal_after_setting_mode():
@@ -649,3 +655,204 @@ def test_start_logs_llm_goal_after_setting_mode():
     mode_pos = source.index("self.mode = mode")
     goal_pos = source.index("self._log_llm_goal(active_strategy)")
     assert goal_pos > mode_pos
+
+
+def test_plan_b_shop_refresh_macro_bounds_and_fallback(war):
+    trace_file = war.llm.tmp_path / "macro_shop.jsonl"
+    war.llm.enable(M7A_CW_LLM_TRACE_FILE=str(trace_file))
+    frame = page(Page.SHOP, stage="2-1", gold=20, shop_refresh_price=2)
+    b = make_board(stage="2-1", gold=20, lineup=war.war.lineup)
+
+    # LLM can hold when built-in wants to refresh
+    assert war.war._llm_should_refresh_shop(
+        frame, b, 2, 0, True, advice=cw_llm.Advice(shop_refresh=False)
+    ) is False
+
+    # LLM can request refresh within cap and gold_floor
+    assert war.war._llm_should_refresh_shop(
+        frame, b, 2, 1, False, advice=cw_llm.Advice(shop_refresh=True, gold_floor=10)
+    ) is True
+
+    # Hard cap blocks LLM refresh when refreshes >= MAX_LLM_SHOP_REFRESHES_PER_STAGE
+    assert war.war._llm_should_refresh_shop(
+        frame, b, 2, cw_llm.MAX_LLM_SHOP_REFRESHES_PER_STAGE, False,
+        advice=cw_llm.Advice(shop_refresh=True),
+    ) is False
+
+    # Gold floor blocks LLM refresh if gold - price < gold_floor
+    assert war.war._llm_should_refresh_shop(
+        frame, b, 2, 0, False, advice=cw_llm.Advice(shop_refresh=True, gold_floor=20)
+    ) is False
+
+    # Unaffordable price always returns False
+    poor = make_board(stage="2-1", gold=1, lineup=war.war.lineup)
+    assert war.war._llm_should_refresh_shop(
+        frame, poor, 2, 0, False, advice=cw_llm.Advice(shop_refresh=True)
+    ) is False
+
+    # None advice falls back to base
+    assert war.war._llm_should_refresh_shop(frame, b, 2, 0, True, advice=None) is True
+    assert war.war._llm_should_refresh_shop(frame, b, 2, 0, False, advice=None) is False
+
+    # default_strategy skips LLM
+    war.war.default_strategy = True
+    assert war.war._llm_should_refresh_shop(
+        frame, b, 2, 0, True, advice=cw_llm.Advice(shop_refresh=False)
+    ) is True
+
+    events = [json.loads(line)["event"] for line in trace_file.read_text(encoding="utf-8").splitlines()]
+    assert "macro_decision" in events
+
+
+def test_plan_b_buy_exp_macro_bounds_and_fallback(war):
+    war.llm.enable()
+    b = make_board(stage="2-2", gold=16, level=4, exp=(0, 4), lineup=war.war.lineup)
+
+    # LLM enables exp buy when affordable
+    with patch.object(war.war, "_llm_advise", return_value=cw_llm.Advice(buy_exp=True, gold_floor=10)):
+        assert war.war._llm_should_buy_exp(b, 4, False) is True
+
+    # Gold floor blocks exp buy if remaining gold < gold_floor
+    with patch.object(war.war, "_llm_advise", return_value=cw_llm.Advice(buy_exp=True, gold_floor=15)):
+        assert war.war._llm_should_buy_exp(b, 4, False) is False
+
+    # LLM holds exp buy
+    with patch.object(war.war, "_llm_advise", return_value=cw_llm.Advice(buy_exp=False)):
+        assert war.war._llm_should_buy_exp(b, 4, True) is False
+
+    # Unaffordable exp always returns False regardless of LLM
+    poor = make_board(stage="2-2", gold=2, level=4, exp=(0, 4), lineup=war.war.lineup)
+    with patch.object(war.war, "_llm_advise", return_value=cw_llm.Advice(buy_exp=True)):
+        assert war.war._llm_should_buy_exp(poor, 4, False) is False
+
+    # LLM returns None -> 100% fallback to base
+    with patch.object(war.war, "_llm_advise", return_value=None):
+        assert war.war._llm_should_buy_exp(b, 4, True) is True
+        assert war.war._llm_should_buy_exp(b, 4, False) is False
+
+
+def test_plan_b_bench_sell_reorders_only_safe_candidates(war):
+    war.llm.enable()
+    u_a = policy.Unit("白露", False, True, stars=1)
+    u_b = policy.Unit("寒鸦", False, True, stars=1)
+    s_a = slot("bench", 0, u_a)
+    s_b = slot("bench", 1, u_b)
+    b = make_board(s_a, s_b, stage="2-3", gold=12, lineup=war.war.lineup)
+    frame = page(Page.BOARD, stage="2-3", gold=12)
+
+    with patch.object(war.war, "_llm_advise", return_value=cw_llm.Advice(sell_bench=("寒鸦", "白露"))):
+        ordered = war.war._llm_order_bench_sales(frame, b, [s_a, s_b], reason="off_roster")
+    assert [s.unit.name for s in ordered] == ["寒鸦", "白露"]
+
+    # Non-saleable / unknown names are ignored; set of slots stays identical
+    with patch.object(war.war, "_llm_advise", return_value=cw_llm.Advice(sell_bench=("那刻夏",))):
+        ordered = war.war._llm_order_bench_sales(frame, b, [s_a, s_b], reason="off_roster")
+    assert [s.unit.name for s in ordered] == ["白露", "寒鸦"]
+
+    # None advice preserves original order
+    with patch.object(war.war, "_llm_advise", return_value=None):
+        ordered = war.war._llm_order_bench_sales(frame, b, [s_a, s_b], reason="off_roster")
+    assert [s.unit.name for s in ordered] == ["白露", "寒鸦"]
+
+    # Single candidate skips LLM entirely
+    with patch.object(war.war, "_llm_advise") as mock_advise:
+        assert war.war._llm_order_bench_sales(frame, b, [s_a], reason="off_roster") == [s_a]
+    mock_advise.assert_not_called()
+
+
+def test_plan_b_halo_refresh_bounds_and_plan_state_update(war):
+    war.llm.enable()
+    frame = page(Page.HALO, stage="2-1")
+    frame.halo_title = lambda idx: ("光环甲", "光环乙")[idx]
+    target = policy.Unit("那刻夏", True, False, stars=2)
+
+    # LLM requests stop early
+    with patch.object(war.war, "_llm_advise", return_value=cw_llm.Advice(halo_refresh=False)):
+        assert war.war._llm_should_refresh_halo(
+            frame, attempt=0, refresh_limit=6, cost=2, remaining=5, gold=20, reserve=0, target=target,
+        ) is False
+
+    # LLM tunes halo_refresh_limit down to 2 -> attempt 2 stops
+    with patch.object(war.war, "_llm_advise", return_value=cw_llm.Advice(halo_refresh_limit=2)):
+        assert war.war._llm_should_refresh_halo(
+            frame, attempt=1, refresh_limit=6, cost=2, remaining=5, gold=20, reserve=0, target=target,
+        ) is True
+        assert war.war._llm_should_refresh_halo(
+            frame, attempt=2, refresh_limit=6, cost=2, remaining=5, gold=20, reserve=0, target=target,
+        ) is False
+
+    # Hard refresh_limit cannot be exceeded even if LLM asks for 10
+    with patch.object(war.war, "_llm_advise", return_value=cw_llm.Advice(halo_refresh=True, halo_refresh_limit=10)):
+        assert war.war._llm_should_refresh_halo(
+            frame, attempt=6, refresh_limit=6, cost=2, remaining=5, gold=20, reserve=0, target=target,
+        ) is False
+
+    # Fallback to True when LLM returns None (including remaining=None for uncounted paid refreshes)
+    with patch.object(war.war, "_llm_advise", return_value=None):
+        assert war.war._llm_should_refresh_halo(
+            frame, attempt=0, refresh_limit=6, cost=2, remaining=5, gold=20, reserve=0, target=target,
+        ) is True
+        assert war.war._llm_should_refresh_halo(
+            frame, attempt=0, refresh_limit=6, cost=2, remaining=None, gold=20, reserve=0, target=target,
+        ) is True
+
+    # _llm_advise persists target_halos and plan_state into _llm_state
+    with patch.object(cw_llm, "advise", return_value=cw_llm.Advice(
+        prefer_halos=("光环甲",), plan="保留光环甲", gold_floor=15, economy_mode="save"
+    )):
+        war.war._llm_advise("halo", ["光环甲"], allowed={"prefer_halos": ("光环甲",)}, frame=frame)
+    state = war.war._llm_state(frame)
+    assert state["plan_state"]["target_halos"] == ["光环甲"]
+    assert state["plan_state"]["gold_floor"] == 15
+    assert state["plan_state"]["economy_mode"] == "save"
+
+
+def test_plan_b_final_node_bypasses_gold_floor(war):
+    war.llm.enable()
+    war.war.mode = "overclock"
+    war.war._llm_plan.gold_floor = 15
+
+    # Overclock 3-5 is the final boss node: sticky gold_floor=15 must not block level-up or refresh
+    boss_board = make_board(stage="3-5", gold=36, level=8, exp=(0, 36), lineup=war.war.lineup)
+    boss_frame = page(Page.SHOP, stage="3-5", gold=36, shop_refresh_price=2)
+    with patch.object(war.war, "_llm_advise", return_value=cw_llm.Advice(plan="终局升人口")):
+        assert war.war._llm_should_buy_exp(boss_board, 4, True) is True
+    assert war.war._llm_should_refresh_shop(
+        boss_frame, make_board(stage="3-5", gold=16, lineup=war.war.lineup), 2, 0, True,
+        advice=cw_llm.Advice(plan="终局搜牌"),
+    ) is True
+
+    # Normal 3-5 is NOT final node: gold_floor still applies
+    war.war.mode = "normal"
+    with patch.object(war.war, "_llm_advise", return_value=cw_llm.Advice(plan="保留金币")):
+        assert war.war._llm_should_buy_exp(boss_board, 4, True) is False
+
+
+def test_plan_b_shop_same_page_dedupe_and_reset(war):
+    war.llm.enable()
+    offer_a = policy.Offer("花火", 2, (470, 194), 0, front=True)
+    offer_b = policy.Offer("星期日", 2, (740, 194), 1, front=True)
+    b = make_board(stage="2-1", gold=20, lineup=war.war.lineup)
+    frame_full = page(Page.SHOP, stage="2-1", gold=20, offers=(offer_a, offer_b), shop_refresh_price=2)
+    frame_after_buy = page(Page.SHOP, stage="2-1", gold=18, offers=(offer_b,), shop_refresh_price=2)
+
+    war.war._open_shop = lambda f: f
+    war.war._settle_shop = lambda f: f
+    war.war._close_shop = lambda f: page(Page.BOARD, stage="2-1", gold=f.gold)
+    war.war._remember_catalog = lambda *args, **kwargs: None
+
+    advice = cw_llm.Advice(prefer_characters=("花火", "星期日"), shop_refresh=False)
+    with patch.object(war.war, "_llm_advise", return_value=advice) as mock_advise, \
+         patch.object(policy, "shop_purchase", return_value=None):
+        war.war._shop(frame_full, b, 0)
+        war.war._shop(frame_after_buy, b, 0)
+    assert mock_advise.call_count == 1
+
+    # Different refresh index triggers a fresh LLM query
+    with patch.object(war.war, "_llm_advise", return_value=advice) as mock_advise, \
+         patch.object(policy, "shop_purchase", return_value=None):
+        war.war._shop(frame_after_buy, b, 1)
+    assert mock_advise.call_count == 1
+
+    war.war._reset_match_state()
+    assert war.war._llm_shop_page_cache is None

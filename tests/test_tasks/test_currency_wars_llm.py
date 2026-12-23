@@ -766,6 +766,157 @@ class CurrencyWarsLlmTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "仅返回 reasoning_content"):
             cw_llm._extract_content(reasoning_only)
 
+    def test_parse_session_goal_extracts_bonds(self):
+        goal = cw_llm.parse_session_goal("完成羁绊链路——激活5幻月游戏奖励条件，顺便看看仙舟舰队")
+        self.assertIn("bond", goal.tags)
+        self.assertEqual(goal.prefer_bonds, ("幻月游戏", "仙舟舰队"))
+        self.assertIn("偏好羁绊=幻月游戏/仙舟舰队", goal.summary())
+        self.assertEqual(goal.as_dict()["prefer_bonds"], ["幻月游戏", "仙舟舰队"])
+        self.assertIn(cw_llm._TAG_ADJUSTMENTS["bond"], goal.adjustments)
+
+        implicit = cw_llm.parse_session_goal("走5幻月游戏")
+        self.assertIn("bond", implicit.tags)
+        self.assertEqual(implicit.prefer_bonds, ("幻月游戏",))
+
+    def test_plan_state_lifecycle_and_clamping(self):
+        plan = cw_llm.PlanState()
+        self.assertEqual(plan.phase, "early")
+        self.assertEqual(cw_llm.PlanState.infer_phase("1-3"), "early")
+        self.assertEqual(cw_llm.PlanState.infer_phase("2-4"), "mid")
+        self.assertEqual(cw_llm.PlanState.infer_phase("3-2"), "late")
+        self.assertEqual(cw_llm.PlanState.infer_phase("3-6"), "endgame")
+
+        goal = cw_llm.parse_session_goal("存钱保利息，凑5幻月游戏")
+        plan.seed_goal(goal)
+        self.assertEqual(plan.economy_mode, "save")
+        self.assertEqual(plan.prefer_bonds, ("幻月游戏",))
+
+        advice = cw_llm.Advice(
+            prefer_halos=("光环A",),
+            plan="2-1 开始提速升人口",
+            economy_mode="level",
+            gold_floor=999,
+        )
+        plan.apply_advice(advice, stage="2-1")
+        self.assertEqual(plan.phase, "mid")
+        self.assertEqual(plan.economy_mode, "level")
+        self.assertEqual(plan.gold_floor, cw_llm.MAX_GOLD_FLOOR)
+        self.assertEqual(plan.target_halos, ("光环A",))
+        self.assertEqual(plan.active_plan, "2-1 开始提速升人口")
+
+        plan.shop_refreshes_used = 3
+        plan.exp_buys_used = 2
+        plan.sync_stage("2-2")
+        self.assertEqual(plan.shop_refreshes_used, 0)
+        self.assertEqual(plan.exp_buys_used, 0)
+
+        for i in range(cw_llm.OUTCOME_LIMIT + 3):
+            plan.record_outcome("shop_refresh", stage="2-2", detail=f"n={i}")
+        self.assertEqual(len(plan.recent_outcomes), cw_llm.OUTCOME_LIMIT)
+        self.assertEqual(plan.recent_outcomes[-1]["detail"], f"n={cw_llm.OUTCOME_LIMIT + 2}")
+
+        data = plan.as_dict()
+        self.assertEqual(data["phase"], "mid")
+        self.assertEqual(data["gold_floor"], cw_llm.MAX_GOLD_FLOOR)
+        self.assertEqual(data["target_halos"], ["光环A"])
+
+        plan.reset()
+        self.assertEqual(plan.goal, "")
+        self.assertEqual(plan.phase, "early")
+        self.assertEqual(plan.economy_mode, "balanced")
+        self.assertIsNone(plan.gold_floor)
+        self.assertEqual(plan.target_halos, ())
+        self.assertEqual(plan.recent_outcomes, [])
+
+    def test_parse_advice_macro_fields_validation_and_clamping(self):
+        allowed = {
+            "prefer_choices": ("refresh", "hold"),
+            "sell_bench": ("白露", "寒鸦"),
+        }
+        advice = cw_llm.parse_advice({
+            "shop_refresh": True,
+            "buy_exp": False,
+            "gold_floor": 120,
+            "sell_bench": ["寒鸦", "那刻夏", "白露", "寒鸦"],
+            "halo_refresh": True,
+            "halo_refresh_limit": 99,
+            "economy_mode": "SAVE",
+            "plan": "先稳住利息",
+        }, allowed)
+        self.assertFalse(advice)
+        self.assertTrue(advice.has_macro)
+        self.assertIs(advice.shop_refresh, True)
+        self.assertIs(advice.buy_exp, False)
+        self.assertEqual(advice.gold_floor, cw_llm.MAX_GOLD_FLOOR)
+        self.assertEqual(advice.sell_bench, ("寒鸦", "白露"))
+        self.assertIs(advice.halo_refresh, True)
+        self.assertEqual(advice.halo_refresh_limit, cw_llm.MAX_LLM_HALO_REFRESHES)
+        self.assertEqual(advice.economy_mode, "save")
+        as_dict = advice.as_dict()
+        self.assertEqual(as_dict["sell_bench"], ["寒鸦", "白露"])
+        self.assertEqual(as_dict["gold_floor"], cw_llm.MAX_GOLD_FLOOR)
+
+        # Invalid types must be ignored (bool is not int; str/int is not bool)
+        invalid = cw_llm.parse_advice({
+            "shop_refresh": "true",
+            "buy_exp": 1,
+            "gold_floor": True,
+            "halo_refresh": 0,
+            "halo_refresh_limit": -5,
+            "economy_mode": "yolo",
+        }, allowed)
+        self.assertIsNone(invalid.shop_refresh)
+        self.assertIsNone(invalid.buy_exp)
+        self.assertIsNone(invalid.gold_floor)
+        self.assertIsNone(invalid.halo_refresh)
+        self.assertEqual(invalid.halo_refresh_limit, 0)
+        self.assertEqual(invalid.economy_mode, "")
+
+        # _normalize_allowed supports sell_bench only when explicitly requested
+        cands = cw_llm._normalize_candidates(["白露", "寒鸦"])
+        norm = cw_llm._normalize_allowed({"sell_bench": ["寒鸦", "不存在"]}, cands)
+        self.assertEqual(norm["sell_bench"], ("寒鸦",))
+
+    def test_plan_state_overclock_final_node_and_cache_ignores_history(self):
+        self.assertEqual(cw_llm.PlanState.infer_phase("3-5", mode="normal"), "late")
+        self.assertEqual(cw_llm.PlanState.infer_phase("3-5", mode="overclock"), "endgame")
+        self.assertEqual(cw_llm.PlanState.infer_phase("3-6", mode="normal"), "endgame")
+
+        self._enable()
+        cw_llm.reset_runtime()
+        response = {
+            "choices": [{
+                "message": {
+                    "content": json.dumps({
+                        "prefer_choices": ["野蛮成长"],
+                        "plan": "拿成长",
+                    }, ensure_ascii=False)
+                }
+            }]
+        }
+        candidates = [{"name": "野蛮成长"}, {"name": "分批扩招"}]
+        allowed = {"prefer_choices": ("野蛮成长", "分批扩招")}
+        with patch.object(cw_llm, "_http_post_json", return_value=response) as post:
+            first = cw_llm.advise(
+                "investment",
+                state={"stage": "3-1", "gold": 40, "history": [], "plan_state": {"active_plan": ""}},
+                candidates=candidates,
+                allowed=allowed,
+            )
+            second = cw_llm.advise(
+                "investment",
+                state={
+                    "stage": "3-1", "gold": 40,
+                    "history": [{"decision": "investment", "plan": "拿成长"}],
+                    "plan_state": {"active_plan": "拿成长"},
+                },
+                candidates=candidates,
+                allowed=allowed,
+            )
+        self.assertIsNotNone(first)
+        self.assertEqual(first, second)
+        self.assertEqual(post.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

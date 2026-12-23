@@ -384,6 +384,8 @@ class CurrencyWars:
         self._llm_last_logged = None
         self._llm_corpus_cache = None
         self._llm_history: list[dict] = []
+        self._llm_plan = cw_llm.PlanState()
+        self._llm_shop_page_cache = None
         self.supply_attempted: dict[int, tuple[int, int] | None] = {}
         self._reset_supply()
 
@@ -1968,7 +1970,12 @@ class CurrencyWars:
                     kept[slot] = "本节点暂未确认可再次尝试出售"
             self._log_bench_holds(board.stage, "出售候选", kept)
         if saleable:
-            return self._sell_for_space(frame, saleable[0], identified=True)
+            saleable = self._llm_order_bench_sales(frame, board, saleable, reason="free_reward_slot")
+            slot = saleable[0]
+            self._llm_plan.bench_sells_used += 1
+            if slot.unit:
+                self._llm_plan.record_outcome("bench_sell", stage=board.stage, detail=f"reward_slot:{slot.unit.name}")
+            return self._sell_for_space(frame, slot, identified=True)
         if optional:
             return frame
         if overflow:
@@ -2323,6 +2330,7 @@ class CurrencyWars:
                 break
             shop_board = replace(board, gold=frame.gold)
             offers = tuple(offer for offer in frame.offers if offer.column not in unavailable_columns)
+            shop_advice = None
             if self.default_strategy:
                 offer = strategy.default_front_offer(shop_board, offers)
             else:
@@ -2331,15 +2339,23 @@ class CurrencyWars:
                 preferred_offers = ()
                 if offers and board.lineup:
                     names = cw_llm.merge_preferences(offer.name for offer in offers)
-                    advice = self._llm_advise(
-                        "shop",
-                        [{"name": offer.name, "cost": offer.cost, "stars": offer.stars,
-                          "column": offer.column + 1, "front": offer.front} for offer in offers],
-                        allowed={"prefer_characters": names, "prefer_choices": names},
-                        frame=frame, state={"gold": frame.gold},
-                    )
-                    if advice:
-                        picked = cw_llm.merge_preferences(advice.prefer_characters, advice.prefer_choices)
+                    offer_keys = frozenset((offer.column, offer.name, offer.cost, offer.stars) for offer in offers)
+                    cached = self._llm_shop_page_cache
+                    if (cached is not None and cached[0] == board.stage and cached[1] == refreshes
+                            and offer_keys <= cached[2]):
+                        shop_advice = cached[3]
+                    else:
+                        shop_advice = self._llm_advise(
+                            "shop",
+                            [{"name": offer.name, "cost": offer.cost, "stars": offer.stars,
+                              "column": offer.column + 1, "front": offer.front} for offer in offers],
+                            allowed={"prefer_characters": names, "prefer_choices": names},
+                            frame=frame, state={"gold": frame.gold},
+                        )
+                        if shop_advice is not None:
+                            self._llm_shop_page_cache = (board.stage, refreshes, offer_keys, shop_advice)
+                    if shop_advice:
+                        picked = cw_llm.merge_preferences(shop_advice.prefer_characters, shop_advice.prefer_choices)
                         preferred_offers = tuple(name for name in picked if name in names)
                 offer = strategy.shop_purchase(
                     shop_board, offers, experience_price=experience_price, skipped=skipped,
@@ -2440,14 +2456,22 @@ class CurrencyWars:
                         break
                     paid = self.a820_paid_refreshes.get(board.stage, 0)
                     policy_refreshes = paid if price else max(0, refreshes - paid)
-                if price is None or not strategy.should_refresh(shop_board, price, policy_refreshes,
-                                                                experience_price=experience_price):
+                base_refresh = price is not None and strategy.should_refresh(
+                    shop_board, price, policy_refreshes, experience_price=experience_price
+                )
+                if not self._llm_should_refresh_shop(
+                    frame, shop_board, price, policy_refreshes, base_refresh,
+                    experience_price=experience_price, advice=shop_advice,
+                ):
                     self._remember_catalog(frame, board.stage, offers, refreshes)
                     break
             frame, pressed = self._refresh_shop(frame, price, refreshes, board.stage)
             refreshes += int(pressed)
             if pressed:
                 unavailable_columns.clear()
+                self._llm_shop_page_cache = None
+                self._llm_plan.shop_refreshes_used += 1
+                self._llm_plan.record_outcome("shop_refresh", stage=board.stage, mode=self.mode, detail=f"price={price}")
         if frame.page == Page.SHOP:
             frame = self._close_shop(frame)
         return frame, refreshes, False
@@ -2474,9 +2498,10 @@ class CurrencyWars:
         return self.frame
 
     def _can_buy_exp(self, board, price):
-        return strategy.should_buy_exp(board, price) or (
+        base = strategy.should_buy_exp(board, price) or (
             board.stage not in self.experience_probes and strategy.should_probe_exp(board, price)
         )
+        return self._llm_should_buy_exp(board, price, base)
 
     def _buy_exp(self, frame, board, price, *, defer_at_node=False, retries=2):
         overlays = PREP_OVERLAYS - {frame.page}
@@ -2560,6 +2585,13 @@ class CurrencyWars:
             self._check_budget()
             log.warning("本节点已尝试一次重读经验，保留当前棋盘继续")
             return self.frame
+        finally:
+            if sent:
+                self._llm_plan.exp_buys_used += 1
+                self._llm_plan.record_outcome(
+                    "buy_exp", stage=board.stage, mode=self.mode,
+                    detail=f"purchases={sent},cost={sent * price}",
+                )
         top_up = bool(sent and credited and not batch_confirmed and board.stage not in self.experience_top_ups
                       and self._lost_experience_presses(board, updated, price, sent))
         if top_up:
@@ -4225,9 +4257,12 @@ class CurrencyWars:
             # 阵容外的卡不占备战席：部署已先用它们补满空位，其余立即出售（第一位面留一张过渡卡）。
             if not board.a820 and (stage, "备战腾位") not in self.deferred_operations and (
                     outsiders := self._reserve_sale_candidates(frame, strategy.off_roster_bench(board))):
+                outsiders = self._llm_order_bench_sales(frame, board, outsiders, reason="off_roster")
                 slot = outsiders[0]
                 log.debug(f"{stage}备战席的{slot.unit.name}不在阵容内，出售腾出备战位")
                 frame = self._sell_for_space(frame, slot, identified=True)
+                self._llm_plan.bench_sells_used += 1
+                self._llm_plan.record_outcome("bench_sell", stage=stage, detail=f"off_roster:{slot.unit.name}")
                 if frame.page != Page.BOARD or frame.stage != stage:
                     return frame
                 shop_needed = True
@@ -4260,9 +4295,12 @@ class CurrencyWars:
             if board.a820 and (stage, "备战腾位") not in self.deferred_operations:
                 sales = dict(strategy.a820_preparation_sales(board, experience_price=price))
                 if saleable := self._reserve_sale_candidates(frame, sales):
+                    saleable = self._llm_order_bench_sales(frame, board, saleable, reason="a820_preparation")
                     slot = saleable[0]
                     log.info(f"{stage} A820 计划出售{slot.unit.name}，{sales[slot]}")
                     frame = self._sell_for_space(frame, slot, identified=True, minimum_price=1)
+                    self._llm_plan.bench_sells_used += 1
+                    self._llm_plan.record_outcome("bench_sell", stage=stage, detail=f"a820:{slot.unit.name}")
                     if frame.page != Page.BOARD or frame.stage != stage:
                         return frame
                     if frame.gold is not None and frame.gold > board.gold:
@@ -4600,6 +4638,7 @@ class CurrencyWars:
         goal = self._llm_goal()
         if not goal.text:
             return None
+        self._llm_plan.seed_goal(goal)
         enabled = self._llm_enabled()
         if enabled:
             log.info(f"货币战争LLM会话目标：{goal.text}")
@@ -4634,6 +4673,13 @@ class CurrencyWars:
                     value = None
                 if value is not None:
                     state[attr] = value
+            if decision == "shop":
+                try:
+                    refresh_price = getattr(frame, "shop_refresh_price", None)
+                except Exception:
+                    refresh_price = None
+                if refresh_price is not None:
+                    state["shop_refresh_price"] = refresh_price
         if not state.get("stage") and self.last_result_stage:
             state["stage"] = self.last_result_stage
         board = self.last_board
@@ -4678,6 +4724,8 @@ class CurrencyWars:
         if goal.text:
             state["goal"] = goal.text
             state["goal_plan"] = goal.as_dict()
+            if not self._llm_plan.goal:
+                self._llm_plan.seed_goal(goal)
         catalog = {}
         try:
             catalog["investment_priority"] = cfg.get_value("currencywars_investment_priority", "strategy")
@@ -4712,11 +4760,17 @@ class CurrencyWars:
                 pass
         if catalog:
             state["catalog"] = catalog
-        if self._llm_history:
-            state["history"] = [dict(entry) for entry in self._llm_history[-cw_llm.HISTORY_LIMIT:]]
         if extra:
             state.update(extra)
+        if state.get("stage"):
+            self._llm_plan.sync_stage(state["stage"], mode=self.mode)
+        state["plan_state"] = self._llm_plan.as_dict()
+        if self._llm_history:
+            state["history"] = [dict(entry) for entry in self._llm_history[-cw_llm.HISTORY_LIMIT:]]
         return state
+
+    def _llm_is_final_node(self, stage):
+        return cw_llm.PlanState.infer_phase(stage, mode=self.mode) == "endgame"
 
     def _llm_advise(self, decision, candidates, *, allowed, frame=None, state=None):
         try:
@@ -4731,6 +4785,7 @@ class CurrencyWars:
             log.debug(f"货币战争LLM决策调用异常，沿用内置策略：{type(error).__name__}")
             return None
         if advice is not None:
+            self._llm_plan.apply_advice(advice, stage=payload_state.get("stage"), mode=self.mode)
             details = []
             for label, field in (("角色", "prefer_characters"), ("选择", "prefer_choices"),
                                  ("补给", "prefer_supplies"), ("光环", "prefer_halos"),
@@ -4738,6 +4793,20 @@ class CurrencyWars:
                 values = getattr(advice, field)
                 if values:
                     details.append(f"{label}={'/'.join(values[:4])}")
+            if advice.shop_refresh is not None:
+                details.append(f"刷新商店={'是' if advice.shop_refresh else '否'}")
+            if advice.buy_exp is not None:
+                details.append(f"购买经验={'是' if advice.buy_exp else '否'}")
+            if advice.gold_floor is not None:
+                details.append(f"保底金币={advice.gold_floor}")
+            if advice.sell_bench:
+                details.append(f"备战出售={'/'.join(advice.sell_bench[:4])}")
+            if advice.halo_refresh is not None:
+                details.append(f"光环刷新={'是' if advice.halo_refresh else '否'}")
+            if advice.halo_refresh_limit is not None:
+                details.append(f"光环上限={advice.halo_refresh_limit}")
+            if advice.economy_mode:
+                details.append(f"经济模式={advice.economy_mode}")
             if advice.plan:
                 details.append(f"计划：{advice.plan}")
             if advice.explanation:
@@ -4765,7 +4834,7 @@ class CurrencyWars:
                 snapshot = {
                     key: payload_state.get(key)
                     for key in ("stage", "choice", "gold", "hp", "level", "goal",
-                                "catalog", "investments")
+                                "catalog", "investments", "plan_state")
                     if payload_state.get(key) is not None
                 }
                 try:
@@ -4777,6 +4846,236 @@ class CurrencyWars:
                 except Exception:
                     pass
         return advice
+
+    def _llm_record_macro(self, decision, *, stage=None, base=None, chosen=None, detail="", advice=None):
+        summary = f"货币战争LLM宏观[{decision}]：{base} -> {chosen}"
+        if detail:
+            summary += f"（{detail}）"
+        log.info(summary)
+        try:
+            cw_llm.append_trace({
+                "event": "macro_decision",
+                "decision": decision,
+                "stage": stage,
+                "base": base,
+                "chosen": chosen,
+                "detail": detail,
+                "plan_state": self._llm_plan.as_dict(),
+                "advice": advice.as_dict() if advice is not None else None,
+            })
+        except Exception:
+            pass
+
+    def _llm_should_refresh_shop(self, frame, board, price, refreshes, base, *,
+                                 experience_price=None, advice=None, query_if_missing=False):
+        """受限商店刷新宏观钩子：严格遵守预算、保底金币与单节点硬刷新上限。"""
+        if self.default_strategy or not self._llm_enabled():
+            return bool(base)
+        if price is None or board.gold is None or board.gold < price:
+            return False
+        if advice is None and query_if_missing:
+            advice = self._llm_advise(
+                "shop_refresh",
+                [{"name": "refresh", "cost": price, "refreshes": refreshes,
+                  "limit": cw_llm.MAX_LLM_SHOP_REFRESHES_PER_STAGE},
+                 {"name": "hold", "cost": 0}],
+                allowed={"prefer_choices": ("refresh", "hold")},
+                frame=frame,
+                state={"stage": board.stage, "gold": board.gold, "refresh_price": price,
+                       "refreshes": refreshes, "experience_price": experience_price,
+                       "base_refresh": bool(base)},
+            )
+        if advice is None:
+            return bool(base)
+        want = advice.shop_refresh
+        if want is None and query_if_missing and advice.prefer_choices:
+            if advice.prefer_choices[0] == "refresh":
+                want = True
+            elif advice.prefer_choices[0] == "hold":
+                want = False
+        gold_floor = (None if self._llm_is_final_node(board.stage)
+                      else (advice.gold_floor if advice.gold_floor is not None else self._llm_plan.gold_floor))
+        decision = bool(base)
+        reason = ""
+        if want is False:
+            decision = False
+            reason = "llm_hold"
+        elif want is True:
+            within_cap = refreshes < cw_llm.MAX_LLM_SHOP_REFRESHES_PER_STAGE
+            within_floor = price == 0 or gold_floor is None or (board.gold - price >= gold_floor)
+            if within_cap and within_floor:
+                decision = True
+                reason = "llm_refresh"
+            elif decision and not within_floor:
+                decision = False
+                reason = f"gold_floor={gold_floor}"
+        elif decision and price > 0 and gold_floor is not None and board.gold - price < gold_floor:
+            decision = False
+            reason = f"gold_floor={gold_floor}"
+        if decision != bool(base):
+            self._llm_record_macro(
+                "shop_refresh", stage=board.stage, base=bool(base), chosen=decision,
+                detail=f"{reason},gold={board.gold},price={price},refreshes={refreshes}",
+                advice=advice,
+            )
+        return decision
+
+    def _llm_should_buy_exp(self, board, price, base, *, advice=None):
+        """受限购买经验宏观钩子：严格遵守可负担预算、保底金币与单节点上限。"""
+        if self.default_strategy or not self._llm_enabled():
+            return bool(base)
+        if price is None or board.gold is None:
+            return False
+        probe = board.exp is None
+        purchases = 1 if probe else board.purchases_to_level
+        if not purchases or board.gold < purchases * price:
+            return False
+        cost = purchases * price
+        if advice is None:
+            advice = self._llm_advise(
+                "buy_exp",
+                [{"name": "buy_exp", "cost": cost, "purchases": purchases, "probe": probe},
+                 {"name": "hold", "cost": 0}],
+                allowed={"prefer_choices": ("buy_exp", "hold")},
+                state={"stage": board.stage, "gold": board.gold, "level": board.level,
+                       "exp_price": price, "purchases": purchases, "base_buy_exp": bool(base)},
+            )
+        if advice is None:
+            return bool(base)
+        want = advice.buy_exp
+        if want is None and advice.prefer_choices:
+            if advice.prefer_choices[0] == "buy_exp":
+                want = True
+            elif advice.prefer_choices[0] == "hold":
+                want = False
+        gold_floor = (None if self._llm_is_final_node(board.stage)
+                      else (advice.gold_floor if advice.gold_floor is not None else self._llm_plan.gold_floor))
+        decision = bool(base)
+        reason = ""
+        if want is False:
+            decision = False
+            reason = "llm_hold"
+        elif want is True:
+            probe_ok = (not probe) or (board.stage not in self.experience_probes)
+            within_cap = self._llm_plan.exp_buys_used < cw_llm.MAX_LLM_EXP_BUYS_PER_STAGE
+            within_floor = gold_floor is None or (board.gold - cost >= gold_floor)
+            if probe_ok and within_cap and within_floor:
+                decision = True
+                reason = "llm_buy_exp"
+            elif decision and not within_floor:
+                decision = False
+                reason = f"gold_floor={gold_floor}"
+        elif decision and gold_floor is not None and board.gold - cost < gold_floor:
+            decision = False
+            reason = f"gold_floor={gold_floor}"
+        if decision != bool(base):
+            self._llm_record_macro(
+                "buy_exp", stage=board.stage, base=bool(base), chosen=decision,
+                detail=f"{reason},gold={board.gold},cost={cost}",
+                advice=advice,
+            )
+        return decision
+
+    def _llm_order_bench_sales(self, frame, board, saleable, *, reason="bench_sell"):
+        """受限备战区卖卡重排：只对已通过安全过滤的 saleable 候选排序，永不引入核心或受保护角色。"""
+        entries = list(saleable)
+        if len(entries) <= 1 or self.default_strategy or not self._llm_enabled():
+            return entries
+        names = cw_llm.merge_preferences(slot.unit.name for slot in entries if slot.unit)
+        if len(names) <= 1:
+            return entries
+        candidates = [
+            {"name": slot.unit.name, "stars": slot.unit.stars,
+             "equipment": slot.unit.equipment, "index": slot.index}
+            for slot in entries if slot.unit
+        ]
+        advice = self._llm_advise(
+            "bench_sell",
+            candidates,
+            allowed={"sell_bench": names},
+            frame=frame,
+            state={"sell_reason": reason, "stage": board.stage, "gold": board.gold},
+        )
+        if advice is None or not advice.sell_bench:
+            return entries
+        reordered = cw_llm.reorder_by_preference(
+            entries, advice.sell_bench, name_of=lambda slot: slot.unit.name if slot.unit else "",
+        )
+        before_names = [slot.unit.name for slot in entries if slot.unit]
+        after_names = [slot.unit.name for slot in reordered if slot.unit]
+        if after_names != before_names:
+            self._llm_record_macro(
+                "bench_sell", stage=board.stage, base=before_names[0], chosen=after_names[0],
+                detail=f"reason={reason},order={'/'.join(after_names[:4])}",
+                advice=advice,
+            )
+        return reordered
+
+    def _llm_should_refresh_halo(self, frame, *, attempt, refresh_limit, cost, remaining,
+                                 gold, reserve, target=None):
+        """受限主角光环刷新钩子：只能在硬上限 refresh_limit 内提前停刷或调整目标，永不突破上限。"""
+        if self.default_strategy or not self._llm_enabled():
+            return True
+        if (attempt >= refresh_limit or (remaining is not None and remaining <= 0)
+                or gold is None or (cost > 0 and gold - cost < reserve)):
+            return False
+        visible_halos = []
+        for idx in (0, 1):
+            try:
+                title = frame.halo_title(idx)
+            except Exception:
+                title = None
+            if title and title not in visible_halos:
+                visible_halos.append(title)
+        candidates = [
+            {"name": "refresh", "cost": cost, "remaining": remaining,
+             "attempt": attempt + 1, "limit": refresh_limit},
+            {"name": "stop", "cost": 0},
+            *[{"name": name, "kind": "halo"} for name in visible_halos],
+        ]
+        allowed = {"prefer_choices": ("refresh", "stop")}
+        if visible_halos:
+            allowed["prefer_halos"] = tuple(visible_halos)
+        advice = self._llm_advise(
+            "halo_refresh",
+            candidates,
+            allowed=allowed,
+            frame=frame,
+            state={"attempt": attempt + 1, "refresh_limit": refresh_limit, "cost": cost,
+                   "remaining": remaining, "gold": gold, "reserve": reserve,
+                   "target": getattr(target, "name", None)},
+        )
+        if advice is None:
+            return True
+        effective_limit = refresh_limit
+        if advice.halo_refresh_limit is not None:
+            effective_limit = min(refresh_limit, max(0, advice.halo_refresh_limit))
+        gold_floor = advice.gold_floor if advice.gold_floor is not None else self._llm_plan.gold_floor
+        effective_reserve = max(reserve, gold_floor or 0)
+        want = advice.halo_refresh
+        if want is None and advice.prefer_choices:
+            if advice.prefer_choices[0] == "stop":
+                want = False
+            elif advice.prefer_choices[0] == "refresh":
+                want = True
+        decision = True
+        reason = ""
+        if want is False:
+            decision = False
+            reason = "llm_stop"
+        elif attempt >= effective_limit:
+            decision = False
+            reason = f"halo_limit={effective_limit}"
+        elif cost > 0 and gold - cost < effective_reserve:
+            decision = False
+            reason = f"reserve={effective_reserve}"
+        if not decision:
+            self._llm_record_macro(
+                "halo_refresh", stage=self.last_result_stage, base=True, chosen=False,
+                detail=f"{reason},attempt={attempt + 1}/{refresh_limit},gold={gold},cost={cost}",
+                advice=advice,
+            )
+        return decision
 
     def _llm_preferred_halos(self, frame, allowed, base_halos, *, target=None, score_fn=None):
         base = tuple(base_halos or ())
@@ -6091,8 +6390,16 @@ class CurrencyWars:
             reserve = 0 if self.lineup else 5
             if remaining == 0 or gold is None or cost > 0 and gold - cost < reserve:
                 break
+            if not self._llm_should_refresh_halo(
+                frame, attempt=attempt, refresh_limit=refresh_limit,
+                cost=cost, remaining=remaining, gold=gold, reserve=reserve,
+                target=target.unit,
+            ):
+                break
             try:
                 frame = self._refresh_halo(frame, refresh, index)
+                self._llm_plan.halo_refreshes_used += 1
+                self._llm_plan.record_outcome("halo_refresh", stage=stage, detail=f"attempt={attempt + 1},cost={cost}")
             except CurrencyWarsRecoverable as error:
                 if isinstance(error, CurrencyWarsReceiptTimeout):
                     self.deferred_operations.add((stage, "光环刷新"))
@@ -7351,6 +7658,8 @@ class CurrencyWars:
         self._escaped_pages.clear()
         self._llm_last_logged = None
         self._llm_history.clear()
+        self._llm_plan.reset()
+        self._llm_shop_page_cache = None
 
     @staticmethod
     def _inmatch_guide_enabled():
