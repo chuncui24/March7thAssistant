@@ -787,6 +787,17 @@ class TestWorkflowCliFlags:
     def test_workflow_name_help_mentions_discovery(self):
         assert '--list-workflows 查看可用名称' in self._main_source()
 
+    def test_cw_llm_flags_defined(self):
+        source = self._main_source()
+        for token in (
+            '--cw-goal',
+            '--cw-chat',
+            'chat_session_goal',
+            'M7A_CW_LLM_GOAL',
+            'validate_goal_input',
+        ):
+            assert token in source
+
 
 class TestLoadWorkflowExecutionPayloadErrors:
     """步骤路径类输入错误统一抛 ValueError（CLI 据此走友好报错而非异常通知）。"""

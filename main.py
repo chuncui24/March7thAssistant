@@ -187,6 +187,16 @@ def parse_args():
     )
     # 内部参数：未提权入口把任务交给管理员进程时传入的运行编号
     agent.add_argument('--account', metavar='UID/名称/all', help='指定本地账号或全部参与轮流的账号')
+    agent.add_argument(
+        '--cw-goal',
+        metavar='TEXT',
+        help='仅本次运行的货币战争 LLM 叠加层目标（不修改配置或 .env）'
+    )
+    agent.add_argument(
+        '--cw-chat',
+        action='store_true',
+        help='运行货币战争前在命令行输入 LLM 叠加层目标并预览策略调整'
+    )
     agent.add_argument('--account-timeout', type=int, default=8 * 60 * 60, help=argparse.SUPPRESS)
     agent.add_argument('--run-id', help=argparse.SUPPRESS)
     # 内部参数：由免 UAC 计划任务启动时最小化自身窗口（计划任务无法指定窗口状态）
@@ -203,6 +213,16 @@ def parse_args():
     args = parser.parse_args()
     if args.account is not None and (not args.account.strip() or any(ord(c) < 32 for c in args.account)):
         parser.error("--account 需要有效的 UID 或名称")
+    if args.cw_chat and args.cw_goal is not None:
+        parser.error("--cw-chat 不能与 --cw-goal 同时使用")
+    if args.cw_chat and args.non_interactive:
+        parser.error("--cw-chat 不能与 --non-interactive 同时使用")
+    if args.cw_goal is not None:
+        from tasks.weekly import currency_wars_llm as cw_llm_goal
+        try:
+            args.cw_goal = cw_llm_goal.validate_goal_input(args.cw_goal)
+        except ValueError as error:
+            parser.error(f"--cw-goal {error}")
     if args.account_timeout <= 0:
         parser.error("--account-timeout 必须大于零")
     if args.page_task and (args.task != "routine" or args.workflow_name):
@@ -340,6 +360,40 @@ if args.non_interactive:
     os.environ["MARCH7TH_NON_INTERACTIVE"] = "1"
 if args.after_finish:
     os.environ["MARCH7TH_AFTER_FINISH"] = args.after_finish
+if args.cw_goal is not None:
+    os.environ["M7A_CW_LLM_GOAL"] = args.cw_goal
+if args.cw_chat:
+    from tasks.weekly import currency_wars_llm as cw_llm
+    stream = sys.stderr if args.json else sys.stdout
+    goal = cw_llm.chat_session_goal(
+        print_fn=lambda text="": print(text, file=stream, flush=True),
+        current_goal=cw_llm.get_settings().goal,
+    )
+    if goal is None:
+        sys.exit(0)
+    if goal:
+        args.cw_goal = goal
+        os.environ["M7A_CW_LLM_GOAL"] = goal
+    else:
+        os.environ.pop("M7A_CW_LLM_GOAL", None)
+    # 提权子进程会继承环境变量，并从 argv 重建本次运行记录；去掉交互参数避免重复提示
+    forwarded = []
+    skip_next = False
+    for token in sys.argv[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--cw-chat":
+            continue
+        if token == "--cw-goal":
+            skip_next = True
+            continue
+        if token.startswith("--cw-goal="):
+            continue
+        forwarded.append(token)
+    if goal:
+        forwarded.extend(["--cw-goal", goal])
+    sys.argv = [sys.argv[0], *forwarded]
 
 
 import atexit
