@@ -454,6 +454,7 @@ def test_absorb_native_recommended_offers_integrates_with_shop_and_off_roster():
     updated_board, updated_shop = war._absorb_native_recommended_offers(fake_frame, board, board, offers)
     assert "绯英" in war.lineup.preferences
     assert "绯英" in updated_shop.lineup.front
+    assert "绯英" in updated_shop.lineup.key_supports
 
     # 统一由 shop_purchase 决定购买（遵守金币/备战位规则）
     chosen = strategy.shop_purchase(updated_shop, offers)

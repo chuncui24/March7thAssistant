@@ -590,7 +590,8 @@ def test_choice_option_generic_investment_and_choice(war):
         assert war.war._choice_option(frame_inv).text == "图鉴利好"
 
 
-def test_shop_passes_preferred_names_and_skips_llm_on_default_strategy(war):
+def test_shop_passes_preferred_names_and_skips_llm_on_default_strategy(war, monkeypatch):
+    monkeypatch.setenv("M7A_CW_LLM_SHOP_GATE", "0")
     war.llm.enable()
     offers = (
         policy.Offer("花火", 2, (400, 900), 0, front=True),
@@ -621,7 +622,7 @@ def test_shop_passes_preferred_names_and_skips_llm_on_default_strategy(war):
 
     assert out_frame is board_frame and refreshes == 0 and bought is False
     assert captured["decision"] == "shop"
-    assert captured["state"] == {"gold": 18}
+    assert captured["state"] == {"gold": 18, "gate_reason": "gate_disabled"}
     assert captured["allowed"] == {
         "prefer_characters": ("花火", "星期日"),
         "prefer_choices": ("花火", "星期日"),
@@ -828,7 +829,8 @@ def test_plan_b_final_node_bypasses_gold_floor(war):
         assert war.war._llm_should_buy_exp(boss_board, 4, True) is False
 
 
-def test_plan_b_shop_same_page_dedupe_and_reset(war):
+def test_plan_b_shop_same_page_dedupe_and_reset(war, monkeypatch):
+    monkeypatch.setenv("M7A_CW_LLM_SHOP_GATE", "0")
     war.llm.enable()
     offer_a = policy.Offer("花火", 2, (470, 194), 0, front=True)
     offer_b = policy.Offer("星期日", 2, (740, 194), 1, front=True)
@@ -856,3 +858,30 @@ def test_plan_b_shop_same_page_dedupe_and_reset(war):
 
     war.war._reset_match_state()
     assert war.war._llm_shop_page_cache is None
+
+def test_shop_llm_gate_triggers_on_checkpoint_and_hp_anomaly(war, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.delenv("M7A_CW_LLM_SHOP_GATE", raising=False)
+    monkeypatch.setenv("M7A_CW_LLM_HP_LOSS_THRESHOLD", "12")
+    lineup = SimpleNamespace(search_levels=(7,), target_level=8)
+    # 1) 常规回合且血量健康 -> 跳过 LLM
+    b_ok = SimpleNamespace(stage="1-3", health=90, lineup=lineup)
+    s_ok = SimpleNamespace(level=4, health=90)
+    assert war.war._should_llm_intervene_shop(b_ok, s_ok, ()) == (False, "routine_shop_rule")
+    # 2) 单回合扣血高于阈值 (90 -> 70, 扣 20 > 12) -> 触发
+    b_drop = SimpleNamespace(stage="1-4", health=70, lineup=lineup)
+    s_drop = SimpleNamespace(level=4, health=70)
+    assert war.war._should_llm_intervene_shop(b_drop, s_drop, ()) == (True, "hp_loss:20>12")
+    # 3) 低血量 (<= 40) -> 触发
+    b_low = SimpleNamespace(stage="2-1", health=35, lineup=lineup)
+    s_low = SimpleNamespace(level=5, health=35)
+    war.war._llm_last_shop_hp = 40
+    assert war.war._should_llm_intervene_shop(b_low, s_low, ()) == (True, "low_hp:35")
+    # 4) 攻略检查点 (7级搜牌) -> 触发
+    war.war._llm_last_shop_hp = 80
+    b_ckpt = SimpleNamespace(stage="2-3", health=80, lineup=lineup)
+    s_ckpt = SimpleNamespace(level=7, health=80)
+    assert war.war._should_llm_intervene_shop(b_ckpt, s_ckpt, ()) == (True, "guide_checkpoint:L7")
+    # 5) 显式关闭门控 -> 总是放行
+    monkeypatch.setenv("M7A_CW_LLM_SHOP_GATE", "0")
+    assert war.war._should_llm_intervene_shop(b_ok, s_ok, ()) == (True, "gate_disabled")

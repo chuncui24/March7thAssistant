@@ -388,6 +388,7 @@ class CurrencyWars:
         self._llm_history: list[dict] = []
         self._llm_plan = cw_llm.PlanState()
         self._llm_shop_page_cache = None
+        self._llm_last_shop_hp = None
         self.supply_attempted: dict[int, tuple[int, int] | None] = {}
         self._reset_supply()
 
@@ -1677,9 +1678,13 @@ class CurrencyWars:
         )
 
     def _close_detail(self, frame):
-        return self._click_to(frame, lambda f: (12, 12),
-                              lambda f: f.page in (Page.BOARD, Page.BENCH_FULL) or f.page in PREP_OVERLAYS,
-                              "未退出角色详情", seconds=7)
+        closed = lambda f: f.page in (Page.BOARD, Page.BENCH_FULL) or f.page in PREP_OVERLAYS
+        try:
+            return self._click_to(frame, lambda f: (12, 12), closed, "未退出角色详情", seconds=7)
+        except CurrencyWarsReadTimeout:
+            log.debug("点击 (12, 12) 未退出角色详情，改用 ESC 兜底关闭")
+            auto.press_key("esc")
+            return self._expect(closed, 5, "ESC 兜底后未退出角色详情")
 
     def _landed_card(self, frame, slot):
         """本节点刚拖到这一格的卡可能还在落位动画中。读盘那帧取作拖动基准时，之后每帧都对不上而一直不拖，
@@ -2096,7 +2101,7 @@ class CurrencyWars:
                 )
 
             frame = self._drag_to(frame, sweep, collected, "拖动后未确认收集节点奖励",
-                                  seconds=4, attempts=1, track_control=False)
+                                  seconds=4, attempts=2, track_control=False)
             if blocked(frame) and frame.page not in PREP_OVERLAYS:
                 if swept is not None and not near_blocked(swept):
                     blocked_orbs.append(swept)
@@ -2341,25 +2346,30 @@ class CurrencyWars:
                 skipped = {} if debug or board.a820 else None
                 preferred_offers = ()
                 if offers and board.lineup:
-                    names = cw_llm.merge_preferences(offer.name for offer in offers)
-                    offer_keys = frozenset((offer.column, offer.name, offer.cost, offer.stars) for offer in offers)
-                    cached = self._llm_shop_page_cache
-                    if (cached is not None and cached[0] == board.stage and cached[1] == refreshes
-                            and offer_keys <= cached[2]):
-                        shop_advice = cached[3]
+                    gate_open, gate_reason = self._should_llm_intervene_shop(board, shop_board, offers)
+                    if not gate_open:
+                        log.debug(f"货币战争LLM商店门控跳过（{gate_reason}）")
                     else:
-                        shop_advice = self._llm_advise(
-                            "shop",
-                            [{"name": offer.name, "cost": offer.cost, "stars": offer.stars,
-                              "column": offer.column + 1, "front": offer.front} for offer in offers],
-                            allowed={"prefer_characters": names, "prefer_choices": names},
-                            frame=frame, state={"gold": frame.gold},
-                        )
-                        if shop_advice is not None:
-                            self._llm_shop_page_cache = (board.stage, refreshes, offer_keys, shop_advice)
-                    if shop_advice:
-                        picked = cw_llm.merge_preferences(shop_advice.prefer_characters, shop_advice.prefer_choices)
-                        preferred_offers = tuple(name for name in picked if name in names)
+                        log.debug(f"货币战争LLM商店门控触发：{gate_reason}")
+                        names = cw_llm.merge_preferences(offer.name for offer in offers)
+                        offer_keys = frozenset((offer.column, offer.name, offer.cost, offer.stars) for offer in offers)
+                        cached = self._llm_shop_page_cache
+                        if (cached is not None and cached[0] == board.stage and cached[1] == refreshes
+                                and offer_keys <= cached[2]):
+                            shop_advice = cached[3]
+                        else:
+                            shop_advice = self._llm_advise(
+                                "shop",
+                                [{"name": offer.name, "cost": offer.cost, "stars": offer.stars,
+                                  "column": offer.column + 1, "front": offer.front} for offer in offers],
+                                allowed={"prefer_characters": names, "prefer_choices": names},
+                                frame=frame, state={"gold": frame.gold, "gate_reason": gate_reason},
+                            )
+                            if shop_advice is not None:
+                                self._llm_shop_page_cache = (board.stage, refreshes, offer_keys, shop_advice)
+                        if shop_advice:
+                            picked = cw_llm.merge_preferences(shop_advice.prefer_characters, shop_advice.prefer_choices)
+                            preferred_offers = tuple(name for name in picked if name in names)
                 offer = strategy.shop_purchase(
                     shop_board, offers, experience_price=experience_price, skipped=skipped,
                     preferred_names=preferred_offers,
@@ -4181,7 +4191,10 @@ class CurrencyWars:
             return frame
         # 对局内读推荐攻略（开新局 1-1、买第一张卡之前）：_settle_board 已用项目自己的
         # 稳定判据等掉「本局奇遇/入场动画」，这里棋盘才真正可操作，书本图标不会被弹窗挡住。
-        if self._inmatch_guide_pending and stage == "1-1":
+        if self._inmatch_guide_pending and (
+            stage == "1-1"
+            or (self._inmatch_guide_filter() is not None and self._inmatch_guide_filter().kind == "code")
+        ):
             self._inmatch_guide_pending = False
             frame = self._apply_inmatch_guide(frame)
             if frame.page != Page.BOARD or frame.stage != stage:
@@ -4774,6 +4787,40 @@ class CurrencyWars:
 
     def _llm_is_final_node(self, stage):
         return cw_llm.PlanState.infer_phase(stage, mode=self.mode) == "endgame"
+
+    def _should_llm_intervene_shop(self, board, shop_board, offers):
+        """门控式商店 LLM 介入：默认不每次刷新都调用，仅在攻略节点/异常承压/低血量时触发。"""
+        import os as _os
+        raw_gate = _os.environ.get("M7A_CW_LLM_SHOP_GATE", "1").strip().lower()
+        if raw_gate in ("0", "false", "off", "no"): 
+            return True, "gate_disabled"
+        # 1) 血量异常 / 低血量触发
+        hp = getattr(board, "health", None)
+        if hp is None:
+            hp = getattr(shop_board, "health", None)
+        if isinstance(hp, (int, float)):
+            last_hp = self._llm_last_shop_hp
+            self._llm_last_shop_hp = hp
+            try:
+                loss_threshold = int(_os.environ.get("M7A_CW_LLM_HP_LOSS_THRESHOLD", "12"))
+            except ValueError:
+                loss_threshold = 12
+            if last_hp is not None and (last_hp - hp) > loss_threshold:
+                return True, f"hp_loss:{int(last_hp - hp)}>{loss_threshold}"
+            if hp <= 40:
+                return True, f"low_hp:{int(hp)}"
+        # 2) 攻略检查点 / 终局节点
+        stage = getattr(board, "stage", None)
+        if self._llm_is_final_node(stage):
+            return True, f"endgame:{stage}"
+        level = getattr(shop_board, "level", None)
+        lineup = getattr(board, "lineup", None)
+        if lineup is not None and level is not None:
+            search_levels = tuple(getattr(lineup, "search_levels", ()) or ())
+            target_level = getattr(lineup, "target_level", None)
+            if level in search_levels or (target_level is not None and level == target_level):
+                return True, f"guide_checkpoint:L{level}"
+        return False, "routine_shop_rule"
 
     def _llm_advise(self, decision, candidates, *, allowed, frame=None, state=None):
         try:
@@ -7667,6 +7714,7 @@ class CurrencyWars:
         self._llm_history.clear()
         self._llm_plan.reset()
         self._llm_shop_page_cache = None
+        self._llm_last_shop_hp = None
 
     @staticmethod
     def _inmatch_guide_filter():
@@ -7721,6 +7769,7 @@ class CurrencyWars:
         guide_front = set(lineup.guide_front)
         compatible_front = set(lineup.compatible_front)
         combo = set(lineup.combo)
+        key_supports = set(lineup.key_supports)
         added = []
         for offer in offers:
             if offer.column not in recommended_cols or offer.name in strategy.SPECIAL or offer.name in existing:
@@ -7728,6 +7777,7 @@ class CurrencyWars:
             existing.add(offer.name)
             added.append((offer.column + 1, offer.name))
             combo.add(offer.name)
+            key_supports.add(offer.name)
             if offer.front:
                 front.append(offer.name)
                 guide_front.add(offer.name)
@@ -7743,6 +7793,7 @@ class CurrencyWars:
             guide_front=frozenset(guide_front),
             compatible_front=frozenset(compatible_front),
             combo=frozenset(combo),
+            key_supports=frozenset(key_supports),
         )
         self.lineup = updated_lineup
         summary = "、".join(f"第 {col} 栏 {name}" for col, name in added)
