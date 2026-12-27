@@ -22,6 +22,7 @@ from module.screen import screen
 from tasks.base.base import Base
 from tasks.base.list_drag import drag_list
 from tasks.base.task_steps import FATAL_GAME_ERRORS, GameRecoveryError
+from tasks.weekly import currency_wars_llm as cw_llm
 from tasks.weekly import currency_wars_strategy as strategy
 from tasks.weekly.currency_wars_equipment import (
     A820_CORE_GEAR, A820_GUIDE_LOADOUT, BASIC, BLUE_DIAMOND, DREAM_EMBLEM, EquipmentOption, a820_inventory_options, a820_reforge_target,
@@ -382,6 +383,11 @@ class CurrencyWars:
         self.deferred_operations = set()
         self.weekly_score = None
         self._start_match_sent = False
+        self._llm_last_logged = None
+        self._llm_corpus_cache = None
+        self._llm_history: list[dict] = []
+        self._llm_plan = cw_llm.PlanState()
+        self._llm_shop_page_cache = None
         self.supply_attempted: dict[int, tuple[int, int] | None] = {}
         self._reset_supply()
 
@@ -1966,7 +1972,12 @@ class CurrencyWars:
                     kept[slot] = "本节点暂未确认可再次尝试出售"
             self._log_bench_holds(board.stage, "出售候选", kept)
         if saleable:
-            return self._sell_for_space(frame, saleable[0], identified=True)
+            saleable = self._llm_order_bench_sales(frame, board, saleable, reason="free_reward_slot")
+            slot = saleable[0]
+            self._llm_plan.bench_sells_used += 1
+            if slot.unit:
+                self._llm_plan.record_outcome("bench_sell", stage=board.stage, detail=f"reward_slot:{slot.unit.name}")
+            return self._sell_for_space(frame, slot, identified=True)
         if optional:
             return frame
         if overflow:
@@ -2321,13 +2332,38 @@ class CurrencyWars:
                 break
             shop_board = replace(board, gold=frame.gold)
             offers = tuple(offer for offer in frame.offers if offer.column not in unavailable_columns)
+            shop_advice = None
             if self.default_strategy:
                 offer = strategy.default_front_offer(shop_board, offers)
             else:
                 board, shop_board = self._absorb_native_recommended_offers(frame, board, shop_board, offers)
                 debug = bool(board.lineup and log.logger.isEnabledFor(DEBUG))
                 skipped = {} if debug or board.a820 else None
-                offer = strategy.shop_purchase(shop_board, offers, experience_price=experience_price, skipped=skipped)
+                preferred_offers = ()
+                if offers and board.lineup:
+                    names = cw_llm.merge_preferences(offer.name for offer in offers)
+                    offer_keys = frozenset((offer.column, offer.name, offer.cost, offer.stars) for offer in offers)
+                    cached = self._llm_shop_page_cache
+                    if (cached is not None and cached[0] == board.stage and cached[1] == refreshes
+                            and offer_keys <= cached[2]):
+                        shop_advice = cached[3]
+                    else:
+                        shop_advice = self._llm_advise(
+                            "shop",
+                            [{"name": offer.name, "cost": offer.cost, "stars": offer.stars,
+                              "column": offer.column + 1, "front": offer.front} for offer in offers],
+                            allowed={"prefer_characters": names, "prefer_choices": names},
+                            frame=frame, state={"gold": frame.gold},
+                        )
+                        if shop_advice is not None:
+                            self._llm_shop_page_cache = (board.stage, refreshes, offer_keys, shop_advice)
+                    if shop_advice:
+                        picked = cw_llm.merge_preferences(shop_advice.prefer_characters, shop_advice.prefer_choices)
+                        preferred_offers = tuple(name for name in picked if name in names)
+                offer = strategy.shop_purchase(
+                    shop_board, offers, experience_price=experience_price, skipped=skipped,
+                    preferred_names=preferred_offers,
+                )
                 if debug:
                     selected = f"本轮选中{offer.name}（第 {offer.column + 1} 栏）" if offer else "本轮没有购买计划"
                     details = [f"第 {card.column + 1} 栏 {card.name}（{card.stars} 星，{card.cost} 金）{skipped[card]}"
@@ -2423,14 +2459,22 @@ class CurrencyWars:
                         break
                     paid = self.a820_paid_refreshes.get(board.stage, 0)
                     policy_refreshes = paid if price else max(0, refreshes - paid)
-                if price is None or not strategy.should_refresh(shop_board, price, policy_refreshes,
-                                                                experience_price=experience_price):
+                base_refresh = price is not None and strategy.should_refresh(
+                    shop_board, price, policy_refreshes, experience_price=experience_price
+                )
+                if not self._llm_should_refresh_shop(
+                    frame, shop_board, price, policy_refreshes, base_refresh,
+                    experience_price=experience_price, advice=shop_advice,
+                ):
                     self._remember_catalog(frame, board.stage, offers, refreshes)
                     break
             frame, pressed = self._refresh_shop(frame, price, refreshes, board.stage)
             refreshes += int(pressed)
             if pressed:
                 unavailable_columns.clear()
+                self._llm_shop_page_cache = None
+                self._llm_plan.shop_refreshes_used += 1
+                self._llm_plan.record_outcome("shop_refresh", stage=board.stage, mode=self.mode, detail=f"price={price}")
         if frame.page == Page.SHOP:
             frame = self._close_shop(frame)
         return frame, refreshes, False
@@ -2457,9 +2501,10 @@ class CurrencyWars:
         return self.frame
 
     def _can_buy_exp(self, board, price):
-        return strategy.should_buy_exp(board, price) or (
+        base = strategy.should_buy_exp(board, price) or (
             board.stage not in self.experience_probes and strategy.should_probe_exp(board, price)
         )
+        return self._llm_should_buy_exp(board, price, base)
 
     def _buy_exp(self, frame, board, price, *, defer_at_node=False, retries=2):
         overlays = PREP_OVERLAYS - {frame.page}
@@ -2543,6 +2588,13 @@ class CurrencyWars:
             self._check_budget()
             log.warning("本节点已尝试一次重读经验，保留当前棋盘继续")
             return self.frame
+        finally:
+            if sent:
+                self._llm_plan.exp_buys_used += 1
+                self._llm_plan.record_outcome(
+                    "buy_exp", stage=board.stage, mode=self.mode,
+                    detail=f"purchases={sent},cost={sent * price}",
+                )
         top_up = bool(sent and credited and not batch_confirmed and board.stage not in self.experience_top_ups
                       and self._lost_experience_presses(board, updated, price, sent))
         if top_up:
@@ -4208,9 +4260,12 @@ class CurrencyWars:
             # 阵容外的卡不占备战席：部署已先用它们补满空位，其余立即出售（第一位面留一张过渡卡）。
             if not board.a820 and (stage, "备战腾位") not in self.deferred_operations and (
                     outsiders := self._reserve_sale_candidates(frame, strategy.off_roster_bench(board))):
+                outsiders = self._llm_order_bench_sales(frame, board, outsiders, reason="off_roster")
                 slot = outsiders[0]
                 log.debug(f"{stage}备战席的{slot.unit.name}不在阵容内，出售腾出备战位")
                 frame = self._sell_for_space(frame, slot, identified=True)
+                self._llm_plan.bench_sells_used += 1
+                self._llm_plan.record_outcome("bench_sell", stage=stage, detail=f"off_roster:{slot.unit.name}")
                 if frame.page != Page.BOARD or frame.stage != stage:
                     return frame
                 shop_needed = True
@@ -4243,9 +4298,12 @@ class CurrencyWars:
             if board.a820 and (stage, "备战腾位") not in self.deferred_operations:
                 sales = dict(strategy.a820_preparation_sales(board, experience_price=price))
                 if saleable := self._reserve_sale_candidates(frame, sales):
+                    saleable = self._llm_order_bench_sales(frame, board, saleable, reason="a820_preparation")
                     slot = saleable[0]
                     log.info(f"{stage} A820 计划出售{slot.unit.name}，{sales[slot]}")
                     frame = self._sell_for_space(frame, slot, identified=True, minimum_price=1)
+                    self._llm_plan.bench_sells_used += 1
+                    self._llm_plan.record_outcome("bench_sell", stage=stage, detail=f"a820:{slot.unit.name}")
                     if frame.page != Page.BOARD or frame.stage != stage:
                         return frame
                     if frame.gold is not None and frame.gold > board.gold:
@@ -4551,6 +4609,526 @@ class CurrencyWars:
                         if role != strategy.CORE for _ in range(min(worn[role, name], required)))
         return a820_reward_score(item, (*self.a820_inventory, *covered), self.a820_core_loadout)
 
+    def _llm_enabled(self):
+        try:
+            return cw_llm.is_enabled()
+        except Exception:
+            return False
+
+    def _llm_corpus(self):
+        if self._llm_corpus_cache is None:
+            self._llm_corpus_cache = cw_llm.build_corpus(extra={
+                "supply_items": list(SUPPLY_ITEMS),
+                "a820_supply_items": list(A820_SUPPLY_ITEMS),
+                "emblem_preferences": list(EMBLEM_PREFERENCES),
+                "a820_emblem_preferences": list(A820_EMBLEM_PREFERENCES),
+                "neutral_environments": list(NEUTRAL_ENVIRONMENTS),
+                "investment_whitelist": sorted(INVESTMENT_WHITELIST),
+                "investment_blacklist": list(INVESTMENT_BLACKLIST),
+                "investment_restrictions": list(INVESTMENT_RESTRICTIONS),
+                "event_risks": list(EVENT_RISKS),
+                "safe_benefits": list(SAFE_BENEFITS),
+            })
+        return self._llm_corpus_cache
+
+    def _llm_goal(self):
+        try:
+            return cw_llm.parse_session_goal(cw_llm.get_settings().goal)
+        except Exception:
+            return cw_llm.SessionGoal()
+
+    def _log_llm_goal(self, active_strategy=None):
+        goal = self._llm_goal()
+        if not goal.text:
+            return None
+        self._llm_plan.seed_goal(goal)
+        enabled = self._llm_enabled()
+        if enabled:
+            log.info(f"货币战争LLM会话目标：{goal.text}")
+            log.info(f"目标解析：{goal.summary()}")
+            for line in goal.adjustments:
+                log.info(f"  · 策略调整：{line}")
+        else:
+            log.warning("货币战争LLM目标已设置，但 LLM 叠加层未启用（检查 M7A_CW_LLM_* 配置），本次沿用内置策略")
+        try:
+            cw_llm.append_trace({
+                "event": "session_goal", "enabled": bool(enabled),
+                "strategy": active_strategy, "mode": self.mode, "goal": goal.as_dict(),
+            })
+        except Exception:
+            pass
+        return goal
+
+    def _llm_state(self, frame=None, *, extra=None, decision=None):
+        state = {"mode": self.mode, "default_strategy": bool(self.default_strategy)}
+        if frame is not None:
+            for attr in ("choice", "stage"):
+                try:
+                    value = getattr(frame, attr, None)
+                except Exception:
+                    value = None
+                if value:
+                    state[attr] = value
+            for attr in ("squad_health", "gold", "level"):
+                try:
+                    value = getattr(frame, attr, None)
+                except Exception:
+                    value = None
+                if value is not None:
+                    state[attr] = value
+            if decision == "shop":
+                try:
+                    refresh_price = getattr(frame, "shop_refresh_price", None)
+                except Exception:
+                    refresh_price = None
+                if refresh_price is not None:
+                    state["shop_refresh_price"] = refresh_price
+        if not state.get("stage") and self.last_result_stage:
+            state["stage"] = self.last_result_stage
+        board = self.last_board
+        if board is not None:
+            try:
+                state.setdefault("stage", board.stage)
+                if board.gold is not None:
+                    state["gold"] = board.gold
+                state["hp"] = board.hp
+                state["used"] = board.used
+                state["capacity"] = board.capacity
+                if board.level is not None:
+                    state["level"] = board.level
+                state["field"] = [
+                    {"name": slot.unit.name, "stars": slot.unit.stars,
+                     "front": slot.unit.front, "back": slot.unit.back}
+                    for slot in board.field if slot.unit
+                ]
+                state["bench"] = [
+                    slot.unit.name for slot in board.slots
+                    if slot.zone == "bench" and slot.occupied and slot.unit
+                ]
+            except Exception:
+                pass
+        if self.lineup is not None:
+            try:
+                state["lineup"] = {
+                    "cores": list(self.lineup.cores),
+                    "front": list(self.lineup.front),
+                    "back": list(self.lineup.back),
+                    "halos": list(self.lineup.halos),
+                    "emblems": list(self.lineup.emblems),
+                    "a820": bool(self.lineup.a820),
+                }
+            except Exception:
+                pass
+        if self.a820_inventory:
+            state["inventory"] = list(self.a820_inventory)
+        if self.a820_investments:
+            state["investments"] = sorted(self.a820_investments)
+        goal = self._llm_goal()
+        if goal.text:
+            state["goal"] = goal.text
+            state["goal_plan"] = goal.as_dict()
+            if not self._llm_plan.goal:
+                self._llm_plan.seed_goal(goal)
+        catalog = {}
+        try:
+            catalog["investment_priority"] = cfg.get_value("currencywars_investment_priority", "strategy")
+        except Exception:
+            pass
+        if self.shop_catalog is not None:
+            try:
+                catalog["shop"] = {
+                    "stage": self.shop_catalog.stage,
+                    "offers": [offer.name for offer in self.shop_catalog.offers],
+                    "refresh_price": self.shop_catalog.refresh_price,
+                    "refreshes": self.shop_catalog.refreshes,
+                }
+            except Exception:
+                pass
+        uncollected = None
+        if frame is not None:
+            try:
+                uncollected = frame.__dict__.get("uncollected_investment_columns")
+            except Exception:
+                uncollected = None
+            if (uncollected is None and decision in ("investment", "choice")
+                    and (extra or {}).get("investment")):
+                try:
+                    uncollected = frame.uncollected_investment_columns
+                except Exception:
+                    uncollected = None
+        if uncollected is not None:
+            try:
+                catalog["uncollected_investment_columns"] = [int(index) + 1 for index in sorted(uncollected)]
+            except Exception:
+                pass
+        if catalog:
+            state["catalog"] = catalog
+        if extra:
+            state.update(extra)
+        if state.get("stage"):
+            self._llm_plan.sync_stage(state["stage"], mode=self.mode)
+        state["plan_state"] = self._llm_plan.as_dict()
+        if self._llm_history:
+            state["history"] = [dict(entry) for entry in self._llm_history[-cw_llm.HISTORY_LIMIT:]]
+        return state
+
+    def _llm_is_final_node(self, stage):
+        return cw_llm.PlanState.infer_phase(stage, mode=self.mode) == "endgame"
+
+    def _llm_advise(self, decision, candidates, *, allowed, frame=None, state=None):
+        try:
+            if not cw_llm.is_enabled():
+                return None
+            payload_state = self._llm_state(frame, extra=state, decision=decision)
+            advice = cw_llm.advise(
+                decision, state=payload_state, candidates=candidates,
+                allowed=allowed, corpus=self._llm_corpus(),
+            )
+        except Exception as error:
+            log.debug(f"货币战争LLM决策调用异常，沿用内置策略：{type(error).__name__}")
+            return None
+        if advice is not None:
+            self._llm_plan.apply_advice(advice, stage=payload_state.get("stage"), mode=self.mode)
+            details = []
+            for label, field in (("角色", "prefer_characters"), ("选择", "prefer_choices"),
+                                 ("补给", "prefer_supplies"), ("光环", "prefer_halos"),
+                                 ("星徽", "prefer_emblems"), ("装备", "prefer_equip")):
+                values = getattr(advice, field)
+                if values:
+                    details.append(f"{label}={'/'.join(values[:4])}")
+            if advice.shop_refresh is not None:
+                details.append(f"刷新商店={'是' if advice.shop_refresh else '否'}")
+            if advice.buy_exp is not None:
+                details.append(f"购买经验={'是' if advice.buy_exp else '否'}")
+            if advice.gold_floor is not None:
+                details.append(f"保底金币={advice.gold_floor}")
+            if advice.sell_bench:
+                details.append(f"备战出售={'/'.join(advice.sell_bench[:4])}")
+            if advice.halo_refresh is not None:
+                details.append(f"光环刷新={'是' if advice.halo_refresh else '否'}")
+            if advice.halo_refresh_limit is not None:
+                details.append(f"光环上限={advice.halo_refresh_limit}")
+            if advice.economy_mode:
+                details.append(f"经济模式={advice.economy_mode}")
+            if advice.plan:
+                details.append(f"计划：{advice.plan}")
+            if advice.explanation:
+                details.append(f"说明：{advice.explanation}")
+            if advice.reason:
+                details.append(f"理由：{advice.reason}")
+            signature = (decision, advice)
+            if details and self._llm_last_logged != signature:
+                self._llm_last_logged = signature
+                log.info(f"货币战争LLM叠加[{decision}]：{'，'.join(details)}")
+                preferences = {
+                    field: list(getattr(advice, field))
+                    for field in cw_llm.ADVICE_FIELDS if getattr(advice, field)
+                }
+                self._llm_history.append({
+                    "decision": decision,
+                    "stage": payload_state.get("stage") or payload_state.get("choice"),
+                    "preferences": preferences,
+                    "plan": advice.plan,
+                    "explanation": advice.explanation,
+                    "reason": advice.reason,
+                })
+                if len(self._llm_history) > cw_llm.HISTORY_LIMIT:
+                    del self._llm_history[:-cw_llm.HISTORY_LIMIT]
+                snapshot = {
+                    key: payload_state.get(key)
+                    for key in ("stage", "choice", "gold", "hp", "level", "goal",
+                                "catalog", "investments", "plan_state")
+                    if payload_state.get(key) is not None
+                }
+                try:
+                    cw_llm.append_trace({
+                        "event": "advice", "decision": decision,
+                        "advice": advice.as_dict(), "state": snapshot,
+                        "candidates": candidates,
+                    })
+                except Exception:
+                    pass
+        return advice
+
+    def _llm_record_macro(self, decision, *, stage=None, base=None, chosen=None, detail="", advice=None):
+        summary = f"货币战争LLM宏观[{decision}]：{base} -> {chosen}"
+        if detail:
+            summary += f"（{detail}）"
+        log.info(summary)
+        try:
+            cw_llm.append_trace({
+                "event": "macro_decision",
+                "decision": decision,
+                "stage": stage,
+                "base": base,
+                "chosen": chosen,
+                "detail": detail,
+                "plan_state": self._llm_plan.as_dict(),
+                "advice": advice.as_dict() if advice is not None else None,
+            })
+        except Exception:
+            pass
+
+    def _llm_should_refresh_shop(self, frame, board, price, refreshes, base, *,
+                                 experience_price=None, advice=None, query_if_missing=False):
+        """受限商店刷新宏观钩子：严格遵守预算、保底金币与单节点硬刷新上限。"""
+        if self.default_strategy or not self._llm_enabled():
+            return bool(base)
+        if price is None or board.gold is None or board.gold < price:
+            return False
+        if advice is None and query_if_missing:
+            advice = self._llm_advise(
+                "shop_refresh",
+                [{"name": "refresh", "cost": price, "refreshes": refreshes,
+                  "limit": cw_llm.MAX_LLM_SHOP_REFRESHES_PER_STAGE},
+                 {"name": "hold", "cost": 0}],
+                allowed={"prefer_choices": ("refresh", "hold")},
+                frame=frame,
+                state={"stage": board.stage, "gold": board.gold, "refresh_price": price,
+                       "refreshes": refreshes, "experience_price": experience_price,
+                       "base_refresh": bool(base)},
+            )
+        if advice is None:
+            return bool(base)
+        want = advice.shop_refresh
+        if want is None and query_if_missing and advice.prefer_choices:
+            if advice.prefer_choices[0] == "refresh":
+                want = True
+            elif advice.prefer_choices[0] == "hold":
+                want = False
+        gold_floor = (None if self._llm_is_final_node(board.stage)
+                      else (advice.gold_floor if advice.gold_floor is not None else self._llm_plan.gold_floor))
+        decision = bool(base)
+        reason = ""
+        if want is False:
+            decision = False
+            reason = "llm_hold"
+        elif want is True:
+            within_cap = refreshes < cw_llm.MAX_LLM_SHOP_REFRESHES_PER_STAGE
+            within_floor = price == 0 or gold_floor is None or (board.gold - price >= gold_floor)
+            if within_cap and within_floor:
+                decision = True
+                reason = "llm_refresh"
+            elif decision and not within_floor:
+                decision = False
+                reason = f"gold_floor={gold_floor}"
+        elif decision and price > 0 and gold_floor is not None and board.gold - price < gold_floor:
+            decision = False
+            reason = f"gold_floor={gold_floor}"
+        if decision != bool(base):
+            self._llm_record_macro(
+                "shop_refresh", stage=board.stage, base=bool(base), chosen=decision,
+                detail=f"{reason},gold={board.gold},price={price},refreshes={refreshes}",
+                advice=advice,
+            )
+        return decision
+
+    def _llm_should_buy_exp(self, board, price, base, *, advice=None):
+        """受限购买经验宏观钩子：严格遵守可负担预算、保底金币与单节点上限。"""
+        if self.default_strategy or not self._llm_enabled():
+            return bool(base)
+        if price is None or board.gold is None:
+            return False
+        probe = board.exp is None
+        purchases = 1 if probe else board.purchases_to_level
+        if not purchases or board.gold < purchases * price:
+            return False
+        cost = purchases * price
+        if advice is None:
+            advice = self._llm_advise(
+                "buy_exp",
+                [{"name": "buy_exp", "cost": cost, "purchases": purchases, "probe": probe},
+                 {"name": "hold", "cost": 0}],
+                allowed={"prefer_choices": ("buy_exp", "hold")},
+                state={"stage": board.stage, "gold": board.gold, "level": board.level,
+                       "exp_price": price, "purchases": purchases, "base_buy_exp": bool(base)},
+            )
+        if advice is None:
+            return bool(base)
+        want = advice.buy_exp
+        if want is None and advice.prefer_choices:
+            if advice.prefer_choices[0] == "buy_exp":
+                want = True
+            elif advice.prefer_choices[0] == "hold":
+                want = False
+        gold_floor = (None if self._llm_is_final_node(board.stage)
+                      else (advice.gold_floor if advice.gold_floor is not None else self._llm_plan.gold_floor))
+        decision = bool(base)
+        reason = ""
+        if want is False:
+            decision = False
+            reason = "llm_hold"
+        elif want is True:
+            probe_ok = (not probe) or (board.stage not in self.experience_probes)
+            within_cap = self._llm_plan.exp_buys_used < cw_llm.MAX_LLM_EXP_BUYS_PER_STAGE
+            within_floor = gold_floor is None or (board.gold - cost >= gold_floor)
+            if probe_ok and within_cap and within_floor:
+                decision = True
+                reason = "llm_buy_exp"
+            elif decision and not within_floor:
+                decision = False
+                reason = f"gold_floor={gold_floor}"
+        elif decision and gold_floor is not None and board.gold - cost < gold_floor:
+            decision = False
+            reason = f"gold_floor={gold_floor}"
+        if decision != bool(base):
+            self._llm_record_macro(
+                "buy_exp", stage=board.stage, base=bool(base), chosen=decision,
+                detail=f"{reason},gold={board.gold},cost={cost}",
+                advice=advice,
+            )
+        return decision
+
+    def _llm_order_bench_sales(self, frame, board, saleable, *, reason="bench_sell"):
+        """受限备战区卖卡重排：只对已通过安全过滤的 saleable 候选排序，永不引入核心或受保护角色。"""
+        entries = list(saleable)
+        if len(entries) <= 1 or self.default_strategy or not self._llm_enabled():
+            return entries
+        names = cw_llm.merge_preferences(slot.unit.name for slot in entries if slot.unit)
+        if len(names) <= 1:
+            return entries
+        candidates = [
+            {"name": slot.unit.name, "stars": slot.unit.stars,
+             "equipment": slot.unit.equipment, "index": slot.index}
+            for slot in entries if slot.unit
+        ]
+        advice = self._llm_advise(
+            "bench_sell",
+            candidates,
+            allowed={"sell_bench": names},
+            frame=frame,
+            state={"sell_reason": reason, "stage": board.stage, "gold": board.gold},
+        )
+        if advice is None or not advice.sell_bench:
+            return entries
+        reordered = cw_llm.reorder_by_preference(
+            entries, advice.sell_bench, name_of=lambda slot: slot.unit.name if slot.unit else "",
+        )
+        before_names = [slot.unit.name for slot in entries if slot.unit]
+        after_names = [slot.unit.name for slot in reordered if slot.unit]
+        if after_names != before_names:
+            self._llm_record_macro(
+                "bench_sell", stage=board.stage, base=before_names[0], chosen=after_names[0],
+                detail=f"reason={reason},order={'/'.join(after_names[:4])}",
+                advice=advice,
+            )
+        return reordered
+
+    def _llm_should_refresh_halo(self, frame, *, attempt, refresh_limit, cost, remaining,
+                                 gold, reserve, target=None):
+        """受限主角光环刷新钩子：只能在硬上限 refresh_limit 内提前停刷或调整目标，永不突破上限。"""
+        if self.default_strategy or not self._llm_enabled():
+            return True
+        if (attempt >= refresh_limit or (remaining is not None and remaining <= 0)
+                or gold is None or (cost > 0 and gold - cost < reserve)):
+            return False
+        visible_halos = []
+        for idx in (0, 1):
+            try:
+                title = frame.halo_title(idx)
+            except Exception:
+                title = None
+            if title and title not in visible_halos:
+                visible_halos.append(title)
+        candidates = [
+            {"name": "refresh", "cost": cost, "remaining": remaining,
+             "attempt": attempt + 1, "limit": refresh_limit},
+            {"name": "stop", "cost": 0},
+            *[{"name": name, "kind": "halo"} for name in visible_halos],
+        ]
+        allowed = {"prefer_choices": ("refresh", "stop")}
+        if visible_halos:
+            allowed["prefer_halos"] = tuple(visible_halos)
+        advice = self._llm_advise(
+            "halo_refresh",
+            candidates,
+            allowed=allowed,
+            frame=frame,
+            state={"attempt": attempt + 1, "refresh_limit": refresh_limit, "cost": cost,
+                   "remaining": remaining, "gold": gold, "reserve": reserve,
+                   "target": getattr(target, "name", None)},
+        )
+        if advice is None:
+            return True
+        effective_limit = refresh_limit
+        if advice.halo_refresh_limit is not None:
+            effective_limit = min(refresh_limit, max(0, advice.halo_refresh_limit))
+        gold_floor = advice.gold_floor if advice.gold_floor is not None else self._llm_plan.gold_floor
+        effective_reserve = max(reserve, gold_floor or 0)
+        want = advice.halo_refresh
+        if want is None and advice.prefer_choices:
+            if advice.prefer_choices[0] == "stop":
+                want = False
+            elif advice.prefer_choices[0] == "refresh":
+                want = True
+        decision = True
+        reason = ""
+        if want is False:
+            decision = False
+            reason = "llm_stop"
+        elif attempt >= effective_limit:
+            decision = False
+            reason = f"halo_limit={effective_limit}"
+        elif cost > 0 and gold - cost < effective_reserve:
+            decision = False
+            reason = f"reserve={effective_reserve}"
+        if not decision:
+            self._llm_record_macro(
+                "halo_refresh", stage=self.last_result_stage, base=True, chosen=False,
+                detail=f"{reason},attempt={attempt + 1}/{refresh_limit},gold={gold},cost={cost}",
+                advice=advice,
+            )
+        return decision
+
+    def _llm_preferred_halos(self, frame, allowed, base_halos, *, target=None, score_fn=None):
+        base = tuple(base_halos or ())
+        if not self._llm_enabled():
+            return base
+        try:
+            texts = frame.halo_effect_texts()
+        except Exception:
+            texts = ()
+        names = []
+        candidates = []
+        for index in allowed or ():
+            try:
+                title = frame.halo_title(index)
+            except Exception:
+                title = None
+            if not title or title in names:
+                continue
+            text = "".join(texts[index]) if index < len(texts) else ""
+            if not text.strip() or any(risk in text for risk in ui.HALO_RISKS):
+                continue
+            value = None
+            if score_fn is not None:
+                try:
+                    value = score_fn(title, index)
+                except Exception:
+                    value = None
+                if not value:
+                    continue
+            names.append(title)
+            item = {"name": title, "effect": text[:120]}
+            if value is not None:
+                item["base_score"] = value
+            candidates.append(item)
+        if not candidates:
+            return base
+        extra = {"a820": bool(self.lineup and self.lineup.a820)}
+        if target is not None:
+            extra["target"] = getattr(target, "name", None)
+            extra["target_stars"] = getattr(target, "stars", None)
+        advice = self._llm_advise(
+            "halo", candidates,
+            allowed={"prefer_halos": tuple(names), "prefer_choices": tuple(names)},
+            frame=frame, state=extra,
+        )
+        if not advice:
+            return base
+        preferred = cw_llm.merge_preferences(advice.prefer_halos, advice.prefer_choices)
+        return cw_llm.merge_preferences(preferred, base) if preferred else base
+
     def _a820_supply_order(self, frame, layout):
         ranked = []
         cards = frame.supply_cards(layout)
@@ -4568,7 +5146,37 @@ class CurrencyWars:
             if item:
                 score += self._a820_equipment_reward_score(item) // 3
             ranked.append((score, label, item))
-        return sorted(ranked, key=lambda entry: (-entry[0], entry[1].point[0]))
+        ranked.sort(key=lambda entry: (-entry[0], entry[1].point[0]))
+        if not ranked:
+            return ranked
+        candidates = []
+        seen = set()
+        for score, label, item in ranked:
+            name = label.text if label.text != "补给卡片" else item
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            candidates.append({"name": name, "item": item, "score": score})
+        if candidates and self._llm_enabled():
+            names = tuple(entry["name"] for entry in candidates)
+            item_names = cw_llm.merge_preferences(entry["item"] for entry in candidates if entry["item"])
+            advice = self._llm_advise(
+                "supply", candidates,
+                allowed={"prefer_supplies": cw_llm.merge_preferences(item_names, names),
+                         "prefer_characters": names, "prefer_choices": names},
+                frame=frame,
+            )
+            if advice:
+                preferred = cw_llm.merge_preferences(
+                    advice.prefer_supplies, advice.prefer_characters, advice.prefer_choices)
+                if preferred:
+                    def pref_key(entry):
+                        ranks = [cw_llm.preference_rank(name, preferred)
+                                 for name in (entry[1].text, entry[2]) if name]
+                        ranks = [rank for rank in ranks if rank is not None]
+                        return ((0, min(ranks)) if ranks else (1, 0), -entry[0], entry[1].point[0])
+                    ranked.sort(key=pref_key)
+        return ranked
 
     def _choice_option(self, frame, *, investment_scores=None):
         title = frame.choice
@@ -4598,6 +5206,41 @@ class CurrencyWars:
                         and (self.default_strategy or card[1] or card[0].text in priorities)]
             if self.default_strategy and (self.last_board is None or not self.last_board.front_count):
                 eligible = [card for card in eligible if card[2]] or eligible
+            if eligible:
+                candidates = []
+                seen = set()
+                for card in eligible:
+                    name = card[0].text if card[0].text != "补给卡片" else card[1]
+                    if not name or name in seen:
+                        continue
+                    seen.add(name)
+                    candidates.append({"name": name, "item": card[1], "front": bool(card[2]),
+                                       "priority": card[0].text in priorities})
+                if candidates:
+                    names = tuple(entry["name"] for entry in candidates)
+                    item_names = cw_llm.merge_preferences(entry["item"] for entry in candidates if entry["item"])
+                    advice = self._llm_advise(
+                        "supply", candidates,
+                        allowed={"prefer_supplies": cw_llm.merge_preferences(item_names, names),
+                                 "prefer_characters": names, "prefer_choices": names},
+                        frame=frame,
+                    )
+                    if advice:
+                        preferred = cw_llm.merge_preferences(
+                            advice.prefer_supplies, advice.prefer_characters, advice.prefer_choices)
+                        if preferred:
+                            def supply_key(card):
+                                ranks = [cw_llm.preference_rank(name, preferred)
+                                         for name in (card[0].text, card[1]) if name]
+                                ranks = [rank for rank in ranks if rank is not None]
+                                base = (
+                                    priorities.index(card[0].text) if card[0].text in priorities else len(priorities),
+                                    supply_items.index(card[1]) if card[1] in supply_items else len(supply_items),
+                                    not card[2], card[0].point[0],
+                                )
+                                return ((0, min(ranks)) if ranks else (1, 0), *base)
+                            best = min(eligible, key=supply_key)
+                            return best[0] if best else None
             best = min(eligible, key=lambda card: (
                 priorities.index(card[0].text) if card[0].text in priorities else len(priorities),
                 supply_items.index(card[1]) if card[1] in supply_items else len(supply_items),
@@ -4611,13 +5254,54 @@ class CurrencyWars:
             if self.lineup:
                 environments = ("连击概念股", "人才下沉", "青梅牛马", "银·金·彩", "头彩",
                                 "长线利好", "增发货币", "人身意外险")
-            for name in (() if a820 else environments):
-                if preferred_environment := frame.find(name, area=(210, 360, 1720, 420)):
+            if not a820 and self._llm_enabled():
+                visible = {}
+                for name in environments:
+                    if label := frame.find(name, area=(210, 360, 1720, 420)):
+                        visible[name] = label
+                if visible:
+                    advice = self._llm_advise(
+                        "environment",
+                        [{"name": name} for name in visible],
+                        allowed={"prefer_choices": tuple(visible), "prefer_characters": tuple(visible)},
+                        frame=frame,
+                    )
+                    chosen_name = None
+                    if advice:
+                        preferred = cw_llm.merge_preferences(advice.prefer_choices, advice.prefer_characters)
+                        chosen_name = next((name for name in preferred if name in visible), None)
+                    if chosen_name is None:
+                        chosen_name = next(iter(visible))
+                    preferred_environment = visible[chosen_name]
                     if not uncollected:
                         return preferred_environment
-                    break
+            if preferred_environment is None:
+                for name in (() if a820 else environments):
+                    if preferred_environment := frame.find(name, area=(210, 360, 1720, 420)):
+                        if not uncollected:
+                            return preferred_environment
+                        break
         if title in ("请选择主角", "选择主角") and not self.default_strategy:
-            for name in (self.lineup.front if self.lineup else ()):
+            front = self.lineup.front if self.lineup else ()
+            if front and self._llm_enabled():
+                visible = {}
+                for name in front:
+                    if label := frame.find(name, area=(350, 235, 1615, 795)):
+                        visible[name] = label
+                if visible:
+                    advice = self._llm_advise(
+                        "protagonist",
+                        [{"name": name} for name in visible],
+                        allowed={"prefer_characters": tuple(visible), "prefer_choices": tuple(visible)},
+                        frame=frame,
+                    )
+                    if advice:
+                        preferred = cw_llm.merge_preferences(advice.prefer_characters, advice.prefer_choices)
+                        for name in preferred:
+                            if name in visible:
+                                return visible[name]
+                    return next(iter(visible.values()))
+            for name in front:
                 if label := frame.find(name, area=(350, 235, 1615, 795)):
                     return label
         if title == "遭遇节点":
@@ -4641,8 +5325,49 @@ class CurrencyWars:
         if title in ui.RECRUIT_CHOICES or title and title == frame.priced_recruitment:
             if a820 and title in ui.RECRUIT_CHOICES:
                 eligible = [card for card in frame.recruitment_cards if card.text not in strategy.SPECIAL]
+                advice = None
+                if eligible:
+                    names = tuple(card.text for card in eligible)
+                    advice = self._llm_advise(
+                        "recruit",
+                        [{"name": card.text,
+                          "score": strategy.a820_reward_recruit_score(self.last_board, card.text)}
+                         for card in eligible],
+                        allowed={"prefer_characters": names, "prefer_choices": names},
+                        frame=frame,
+                    )
+                preferred = (cw_llm.merge_preferences(advice.prefer_characters, advice.prefer_choices)
+                             if advice else ())
+                if preferred:
+                    def recruit_key(card):
+                        rank = cw_llm.preference_rank(card.text, preferred)
+                        base = (strategy.a820_reward_recruit_score(self.last_board, card.text), -card.point[0])
+                        return ((1, -rank) if rank is not None else (0, 0), *base)
+                    return max(eligible, key=recruit_key, default=None)
                 return max(eligible, key=lambda card: (
                     strategy.a820_reward_recruit_score(self.last_board, card.text), -card.point[0]), default=None)
+            eligible = [label for label in frame.recruitment_cards if label.text not in strategy.SPECIAL]
+            advice = None
+            if eligible:
+                names = tuple(label.text for label in eligible)
+                advice = self._llm_advise(
+                    "recruit",
+                    [{"name": label.text, "sustain": label.text in strategy.SUSTAIN,
+                      "priority": label.text in priorities} for label in eligible],
+                    allowed={"prefer_characters": names, "prefer_choices": names},
+                    frame=frame,
+                )
+            preferred = (cw_llm.merge_preferences(advice.prefer_characters, advice.prefer_choices)
+                         if advice else ())
+            if preferred and eligible:
+                def recruit_key(label):
+                    rank = cw_llm.preference_rank(label.text, preferred)
+                    base = (
+                        priorities.index(label.text) if label.text in priorities else len(priorities),
+                        label.text not in strategy.SUSTAIN, label.point[0],
+                    )
+                    return ((0, rank) if rank is not None else (1, 0), *base)
+                return min(eligible, key=recruit_key, default=None)
             return min(frame.recruitment_cards, key=lambda label: (
                 label.text in strategy.SPECIAL,
                 priorities.index(label.text) if label.text in priorities else len(priorities),
@@ -4654,16 +5379,66 @@ class CurrencyWars:
                 order = A820_EMBLEM_PREFERENCES if a820 else (
                     (*self.lineup.emblems, *EMBLEM_PREFERENCES) if self.lineup else EMBLEM_PREFERENCES
                 )
+                advice = None
+                if emblems:
+                    names = tuple(label.text for label in emblems)
+                    advice = self._llm_advise(
+                        "emblem", [{"name": label.text} for label in emblems],
+                        allowed={"prefer_emblems": names, "prefer_choices": names},
+                        frame=frame,
+                    )
+                preferred = (cw_llm.merge_preferences(advice.prefer_emblems, advice.prefer_choices)
+                             if advice else ())
+                if preferred:
+                    def emblem_key(label):
+                        rank = cw_llm.preference_rank(label.text, preferred)
+                        base = order.index(label.text) if label.text in order else len(order)
+                        return ((0, rank) if rank is not None else (1, 0), base, label.point[0])
+                    return min(emblems, key=emblem_key, default=None)
                 return min(emblems, key=lambda label: (
                     order.index(label.text) if label.text in order else len(order), label.point[0]
                 ), default=None)
             area = ui.ITEM_CARD_NAMES if title in (ui.EQUIPMENT_REWARD, ui.AHA_EQUIPMENT_REWARD) else (230, 220, 1750, 839)
             if a820 and title in ui.ITEM_CHOICES:
-                ranked = ((self._a820_equipment_reward_score(label.text), label)
-                          for label in frame.texts(area))
-                score, reward = max(ranked, key=lambda entry: (entry[0], -entry[1].point[0]), default=(0, None))
+                scored = [(self._a820_equipment_reward_score(label.text), label)
+                          for label in frame.texts(area)]
+                positive = [(score, label) for score, label in scored if score > 0]
+                if positive:
+                    names = tuple(label.text for score, label in positive)
+                    advice = self._llm_advise(
+                        "reward_equip",
+                        [{"name": label.text, "score": score} for score, label in positive],
+                        allowed={"prefer_equip": names, "prefer_supplies": names, "prefer_choices": names},
+                        frame=frame,
+                    )
+                    preferred = cw_llm.merge_preferences(
+                        advice.prefer_equip, advice.prefer_supplies, advice.prefer_choices) if advice else ()
+                    if preferred:
+                        def reward_key(entry):
+                            score, label = entry
+                            rank = cw_llm.preference_rank(label.text, preferred)
+                            return ((1, -rank) if rank is not None else (0, 0), score, -label.point[0])
+                        return max(positive, key=reward_key)[1]
+                score, reward = max(scored, key=lambda entry: (entry[0], -entry[1].point[0]), default=(0, None))
                 if score > 0:
                     return reward
+            if title in (ui.EQUIPMENT_REWARD, ui.AHA_EQUIPMENT_REWARD):
+                reward_labels = frame.item_cards()
+                advice = None
+                if reward_labels:
+                    names = tuple(label.text for label in reward_labels)
+                    advice = self._llm_advise(
+                        "reward_equip", [{"name": label.text} for label in reward_labels],
+                        allowed={"prefer_equip": names, "prefer_supplies": names, "prefer_choices": names},
+                        frame=frame,
+                    )
+                preferred = cw_llm.merge_preferences(
+                    advice.prefer_equip, advice.prefer_supplies, advice.prefer_choices) if advice else ()
+                if preferred:
+                    by_name = {label.text: label for label in reward_labels}
+                    for name in preferred:
+                        if name in by_name:
+                            return by_name[name]
             for name in (*priorities, *supply_items):
                 if label := frame.find(name, area=area):
                     return label
@@ -4753,6 +5528,52 @@ class CurrencyWars:
                 elif self.default_strategy and catalog_fallback is None and not any(word in effect for word in EVENT_RISKS):
                     # 新图鉴图标已定位卡片。漏读标题时仍可选择同组内的固定卡位。
                     catalog_fallback = ui.Label("未收录投资", frame.investment_card_point(index))
+        legal_names = []
+        seen_names = set()
+        candidate_details = []
+        for score, card in scores:
+            if card.text in ("投资卡牌", "未收录投资") or card.text in seen_names:
+                continue
+            seen_names.add(card.text)
+            legal_names.append(card.text)
+            candidate_details.append({"name": card.text, "score": score, "source": "strategy"})
+        for rank, score, card in catalog_scores:
+            if card.text in ("投资卡牌", "未收录投资"):
+                continue
+            if card.text not in seen_names:
+                seen_names.add(card.text)
+                legal_names.append(card.text)
+                candidate_details.append({"name": card.text, "score": score, "catalog_rank": rank})
+        preferred_choices = ()
+        if candidate_details and self._llm_enabled():
+            names = tuple(legal_names)
+            advice = self._llm_advise(
+                "investment" if investment else "choice", candidate_details,
+                allowed={"prefer_choices": names},
+                frame=frame,
+                state={"investment": bool(investment), "a820": bool(a820)},
+            )
+            if advice:
+                preferred_choices = cw_llm.merge_preferences(advice.prefer_choices)
+        if preferred_choices:
+            def catalog_key(option):
+                rank = cw_llm.preference_rank(option[2].text, preferred_choices)
+                return ((1, -rank) if rank is not None else (0, 0), option[0], option[1])
+
+            matches = []
+            for rank, score, card in catalog_scores:
+                preference = cw_llm.preference_rank(card.text, preferred_choices)
+                if preference is not None:
+                    # 同 rank 时图鉴候选优先，再按图鉴排名/分数择优。
+                    matches.append(((preference, 0, -rank, -score), card))
+            for score, card in scores:
+                preference = cw_llm.preference_rank(card.text, preferred_choices)
+                if preference is not None:
+                    matches.append(((preference, 1, 0, -score), card))
+            if matches:
+                return min(matches, key=lambda entry: entry[0])[1]
+            if catalog_scores:
+                return max(catalog_scores, key=catalog_key)[2]
         if catalog_scores:
             return max(catalog_scores, key=lambda option: option[:2])[2]
         return catalog_fallback or preferred_environment or max(scores, key=lambda option: option[0], default=(0, None))[1]
@@ -5545,6 +6366,7 @@ class CurrencyWars:
         target, _ = selection.cards[0]
 
         halos = self.lineup.halos if self.lineup else ()
+        base_halos = halos
         if not self.default_strategy and not any(frame.halo_effect_texts()):
             frame = self._wait(lambda f: f.page == Page.HALO and any(f.halo_effect_texts()), 3) or frame
         stage = self.last_result_stage
@@ -5556,6 +6378,7 @@ class CurrencyWars:
         retry_refresh = (not self.default_strategy or not allowed) and (stage, "光环刷新") not in self.deferred_operations
         max_difficulty = 5 if (self.lineup is None and cfg.currencywars_rank_difficulty == "lowest"
                                and target.unit is not None and (target.unit.stars or 0) >= 2) else 0
+        halos = self._llm_preferred_halos(frame, allowed, base_halos, target=target.unit)
         effect = frame.halo_effect(allowed=allowed, preferred=halos)
         if self.lineup:
             effect = effect or frame.halo_effect(allow_support=True, preferred=halos)
@@ -5572,8 +6395,16 @@ class CurrencyWars:
             reserve = 0 if self.lineup else 5
             if remaining == 0 or gold is None or cost > 0 and gold - cost < reserve:
                 break
+            if not self._llm_should_refresh_halo(
+                frame, attempt=attempt, refresh_limit=refresh_limit,
+                cost=cost, remaining=remaining, gold=gold, reserve=reserve,
+                target=target.unit,
+            ):
+                break
             try:
                 frame = self._refresh_halo(frame, refresh, index)
+                self._llm_plan.halo_refreshes_used += 1
+                self._llm_plan.record_outcome("halo_refresh", stage=stage, detail=f"attempt={attempt + 1},cost={cost}")
             except CurrencyWarsRecoverable as error:
                 if isinstance(error, CurrencyWarsReceiptTimeout):
                     self.deferred_operations.add((stage, "光环刷新"))
@@ -5586,6 +6417,7 @@ class CurrencyWars:
                     self.halo_candidate = None
                     return frame
                 break
+            halos = self._llm_preferred_halos(frame, (0, 1), base_halos, target=target.unit)
             effect = frame.halo_effect(preferred=halos)
             if self.lineup:
                 effect = effect or frame.halo_effect(allow_support=True, preferred=halos)
@@ -5676,9 +6508,24 @@ class CurrencyWars:
                          and strategy.a820_halo_score(f.halo_title(index), target.unit, board, f.halo_gold) != 0)
 
         def choose_effect(f, indices, *, difficulty=0):
+            preferred_halos = self._llm_preferred_halos(
+                f, indices, (), target=target.unit,
+                score_fn=lambda name, index: strategy.a820_halo_score(
+                    name, target.unit, board, f.halo_gold),
+            )
+
+            def effect_priority(name):
+                base = strategy.a820_halo_score(name, target.unit, board, f.halo_gold)
+                if not base or not preferred_halos:
+                    return base
+                rank = cw_llm.preference_rank(name, preferred_halos)
+                if rank is None:
+                    return base
+                # 仅对原有合法且非零评分的光环提升排序，不越过 allowed_effects 的安全过滤。
+                return base + 200 - rank * 5
+
             return f.halo_effect(allow_support=True, allowed=indices, max_difficulty=difficulty,
-                                 effect_priority=lambda name: strategy.a820_halo_score(
-                                     name, target.unit, board, f.halo_gold))
+                                 effect_priority=effect_priority)
 
         def strong_difficulty_cards(f):
             if (board is None or board.stage != stage or board.hp is None or board.hp < 65
@@ -6816,6 +7663,10 @@ class CurrencyWars:
         self._last_match_page = None
         self._battle_entry_stage = None
         self._escaped_pages.clear()
+        self._llm_last_logged = None
+        self._llm_history.clear()
+        self._llm_plan.reset()
+        self._llm_shop_page_cache = None
 
     @staticmethod
     def _inmatch_guide_filter():
@@ -7348,6 +8199,7 @@ class CurrencyWars:
         self.result = None
         self.screenshot = None
         self.mode = mode
+        self._log_llm_goal(active_strategy)
         # 直接接管局内页面时先用配置读棋盘，续局菜单显示的才是该局模式。
         self.mode_confirmed = False
         matches = 0

@@ -102,6 +102,16 @@ class TestWorkerCommand:
         monkeypatch.setattr(sys, "executable", str(tmp_path / "m7a.exe"))
         assert cli_entry.worker_command(["power"], "20261030-000001-aaaa")[0] == str(tmp_path / "m7a.exe")
 
+    def test_preserves_currency_wars_goal_flags(self, workdir):
+        cmd_space = cli_entry.worker_command(["currencywars", "--cw-goal", "集图鉴优先"], "20261030-000001-aaaa")
+        assert cmd_space[2:] == ["currencywars", "--cw-goal", "集图鉴优先", "--run-id", "20261030-000001-aaaa", "--non-interactive"]
+
+        cmd_eq = cli_entry.worker_command(["currencywars", "--cw-goal=集图鉴优先"], "20261030-000001-aaaa")
+        assert cmd_eq[2:] == ["currencywars", "--cw-goal=集图鉴优先", "--run-id", "20261030-000001-aaaa", "--non-interactive"]
+
+        cmd_chat = cli_entry.worker_command(["currencywars", "--cw-chat"], "20261030-000001-aaaa")
+        assert cmd_chat[2:] == ["currencywars", "--cw-chat", "--run-id", "20261030-000001-aaaa", "--non-interactive"]
+
 
 class TestRunTaskElevated:
     def test_follows_output_and_returns_exit_code(self, workdir):
@@ -539,3 +549,49 @@ class TestReadOnlyCommands:
         assert result.returncode == 0
         assert b"--minimize-console" not in result.stdout and b"--run-id" not in result.stdout
         assert _run_main("--minimize-console", "--version").returncode == 0
+
+
+class TestCurrencyWarsGoalCli:
+    """货币战争 LLM 运行前目标 CLI 参数校验与只读/取消行为。"""
+
+    @pytest.mark.parametrize("bad_goal", ["bad\x01goal", "x" * 501, ""])
+    def test_rejects_invalid_cw_goal(self, bad_goal):
+        result = _run_main("--cw-goal", bad_goal, "--list")
+        assert result.returncode == runs.EXIT_USAGE
+        assert "--cw-goal" in result.stderr.decode("utf-8", errors="replace")
+
+    def test_valid_cw_goal_with_readonly_list_does_not_write_config(self):
+        root = Path(os.environ["M7A_DATA_DIR"])
+        config = root / "config.yaml"
+        before = config.read_bytes() if config.exists() else None
+        result = _run_main("--cw-goal", "集图鉴优先", "--list")
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        after = config.read_bytes() if config.exists() else None
+        assert before == after
+
+    @pytest.mark.parametrize("flags", [
+        ("--cw-chat", "--cw-goal", "x", "--list"),
+        ("--cw-chat", "--non-interactive", "--list"),
+    ])
+    def test_rejects_conflicting_cw_chat_flags(self, flags):
+        result = _run_main(*flags)
+        assert result.returncode == runs.EXIT_USAGE
+        assert "--cw-chat" in result.stderr.decode("utf-8", errors="replace")
+
+    def test_cw_chat_cancel_exits_cleanly(self, tmp_path):
+        env = dict(
+            os.environ,
+            MARCH7TH_CONFIG_READONLY="1",
+            M7A_CW_LLM_ENV_FILE=str(tmp_path / "missing.env"),
+        )
+        result = subprocess.run(
+            [sys.executable, str(REPO / "main.py"), "--cw-chat", "currencywars"],
+            cwd=REPO,
+            input=b"q\n",
+            capture_output=True,
+            timeout=120,
+            env=env,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        stdout = result.stdout.decode("utf-8", errors="replace")
+        assert "已取消目标输入" in stdout

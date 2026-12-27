@@ -14,6 +14,8 @@ def pytest_configure(config):
     patch = pytest.MonkeyPatch()
     # 测试及子进程（含本地 pytest 与 CI）一律禁止向生产遥测服务上报。
     patch.setenv("M7A_DISABLE_TELEMETRY", "1")
+    # 防止本机根目录 .env 开启的货币战争 LLM 叠加层在普通单测中发起真实网络请求。
+    patch.setenv("M7A_CW_LLM_ENABLED", "0")
     # Several modules import cfg and open log files during collection, before tmp_path fixtures run.
     from utils import paths
     if not os.environ.get("M7A_DATA_DIR") and not os.environ.get(paths.SESSION_ENV):
