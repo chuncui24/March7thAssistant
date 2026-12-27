@@ -2324,6 +2324,7 @@ class CurrencyWars:
             if self.default_strategy:
                 offer = strategy.default_front_offer(shop_board, offers)
             else:
+                board, shop_board = self._absorb_native_recommended_offers(frame, board, shop_board, offers)
                 debug = bool(board.lineup and log.logger.isEnabledFor(DEBUG))
                 skipped = {} if debug or board.a820 else None
                 offer = strategy.shop_purchase(shop_board, offers, experience_price=experience_price, skipped=skipped)
@@ -4722,6 +4723,8 @@ class CurrencyWars:
                 score += self._investment_value(effect)
                 score += 9 * any(word in effect for word in ("超光速提拔", "脱颖而出", "1费角色升星", "1费角色获得"))
                 score += 5 * any(word in effect for word in ("连击星徽", "免费刷新", "初始能量", "小小巨人星徽"))
+                if self.lineup.emblems and any(emblem in effect for emblem in self.lineup.emblems):
+                    score += 5
                 score += 4 * any(word in effect for word in ("武装箱", "进阶装备", "立刻获得", "立即获得"))
             score += 2 * any(word in effect for word in ("伤害增幅", "恢复能量", "速度增幅提高"))
             score += 3 * bool(re.search(
@@ -6815,19 +6818,109 @@ class CurrencyWars:
         self._escaped_pages.clear()
 
     @staticmethod
-    def _inmatch_guide_enabled():
-        """局内推荐攻略开关：显式环境变量优先，否则读配置（默认关闭）。"""
+    def _inmatch_guide_filter():
+        """局内攻略目标：显式环境变量优先（code/mine/bond/character），其次读配置；未配置返回 None。"""
+        import os as _os
+        from dynamic_guide import parse_guide_filter
+        code = _os.environ.get("M7A_INMATCH_GUIDE_CODE")
+        if code:
+            return parse_guide_filter("code", code)
+        mine = _os.environ.get("M7A_INMATCH_GUIDE_MINE")
+        if mine:
+            return parse_guide_filter("mine", mine)
+        bond = _os.environ.get("M7A_INMATCH_GUIDE_BOND")
+        if bond:
+            return parse_guide_filter("bond", bond)
+        character = _os.environ.get("M7A_INMATCH_GUIDE_CHAR")
+        if character:
+            return parse_guide_filter("character", character)
+        mode = cfg.get_value("currencywars_inmatch_guide_mode", "")
+        target = cfg.get_value("currencywars_inmatch_guide_target", "")
+        return parse_guide_filter(mode, target)
+
+    @classmethod
+    def _inmatch_guide_enabled(cls):
+        """局内攻略开关：显式环境变量优先；指定筛选目标或实机应用时自动开启；否则读配置（默认关闭）。"""
         import os as _os
         env = _os.environ.get("M7A_INMATCH_GUIDE")
         if env is not None:
             return env != "0"
+        if cls._inmatch_guide_filter() is not None or cls._inmatch_guide_apply_enabled():
+            return True
         return bool(cfg.get_value("currencywars_inmatch_guide", False))
 
-    def _apply_inmatch_guide(self, frame):
-        """对局内点书本读「推荐攻略」第一条，覆盖阵容。返回刷新后 frame；失败沿用旧阵容。"""
+    def _absorb_native_recommended_offers(self, frame, board, shop_board, offers):
+        """将商店中带原生攻略橙书角标、但尚未进入阵容名单的角色补全到 lineup。
+
+        不绕过 strategy.shop_purchase：仍由统一购买策略校验备战位、合成、利息和星级上限，
+        同时避免买下后被 off_roster_bench 当成阵容外角色立刻卖出。
+        """
+        if self.default_strategy or board.lineup is None or board.a820 or not offers:
+            return board, shop_board
         try:
-            from dynamic_guide import read_and_build_lineup
-            fresh, info = read_and_build_lineup(auto, log)
+            recommended_cols = getattr(frame, "recommended_offer_columns", frozenset())
+        except Exception:
+            return board, shop_board
+        if not recommended_cols:
+            return board, shop_board
+        lineup = board.lineup
+        existing = set(lineup.preferences)
+        front = list(lineup.front)
+        back = list(lineup.back)
+        guide_front = set(lineup.guide_front)
+        compatible_front = set(lineup.compatible_front)
+        combo = set(lineup.combo)
+        added = []
+        for offer in offers:
+            if offer.column not in recommended_cols or offer.name in strategy.SPECIAL or offer.name in existing:
+                continue
+            existing.add(offer.name)
+            added.append((offer.column + 1, offer.name))
+            combo.add(offer.name)
+            if offer.front:
+                front.append(offer.name)
+                guide_front.add(offer.name)
+                compatible_front.add(offer.name)
+            if offer.back or not offer.front:
+                back.append(offer.name)
+        if not added:
+            return board, shop_board
+        updated_lineup = replace(
+            lineup,
+            front=tuple(front),
+            back=tuple(back),
+            guide_front=frozenset(guide_front),
+            compatible_front=frozenset(compatible_front),
+            combo=frozenset(combo),
+        )
+        self.lineup = updated_lineup
+        summary = "、".join(f"第 {col} 栏 {name}" for col, name in added)
+        log.info(f"商店原生推荐角标补全阵容：{summary}")
+        return replace(board, lineup=updated_lineup), replace(shop_board, lineup=updated_lineup)
+
+    @classmethod
+    def _inmatch_guide_apply_enabled(cls):
+        """是否点击游戏内「应用攻略」按钮：显式环境变量优先，其次读配置（默认关闭）。"""
+        import os as _os
+        env = _os.environ.get("M7A_INMATCH_GUIDE_APPLY")
+        if env is not None:
+            return env.strip().lower() not in ("", "0", "false", "no", "off")
+        return bool(cfg.get_value("currencywars_inmatch_guide_apply", False))
+
+    def _apply_inmatch_guide(self, frame):
+        """对局内点书本读「推荐攻略」第一条（或按筛选条件/攻略码/我的阵容应用）。"""
+        try:
+            from dynamic_guide import apply_my_lineup, read_and_build_lineup
+            guide_filter = self._inmatch_guide_filter()
+            if guide_filter is not None and guide_filter.kind == "mine":
+                ok = apply_my_lineup(auto, log, guide_filter, track_equip=True)
+                log.info(f"对局内「我的阵容」应用结果：{ok}（目标={guide_filter.name}）")
+                return self._observe()
+            apply_in_game = self._inmatch_guide_apply_enabled() or (
+                guide_filter is not None and guide_filter.kind == "code"
+            )
+            fresh, info = read_and_build_lineup(auto, log, guide_filter=guide_filter,
+                                                apply_in_game=apply_in_game)
             if fresh is not None:
                 self.lineup = fresh
                 self.default_strategy = False
@@ -6837,9 +6930,16 @@ class CurrencyWars:
                 self.slot_cache.clear()
                 self.equipment_checks.clear()
                 self.equipment_focus = None
-                log.info(f"对局内已选推荐攻略第一条：{info.get('title') if info else '?'} 核心={fresh.cores}")
+                source = f"热门攻略筛选（{guide_filter.summary()}）" if guide_filter else "推荐攻略第一条"
+                extra = []
+                if fresh.emblems:
+                    extra.append(f"星徽={fresh.emblems}")
+                if apply_in_game:
+                    extra.append(f"实机应用={bool(info and info.get('applied_in_game'))}")
+                suffix = (" " + " ".join(extra)) if extra else ""
+                log.info(f"对局内已选{source}：{info.get('title') if info else '?'} 核心={fresh.cores}{suffix}")
             else:
-                log.warning("对局内推荐攻略读取失败，沿用启动时的阵容")
+                log.warning("对局内攻略读取失败，沿用启动时的阵容")
             frame = self._observe()
         except CurrencyWarsTerminalError:
             # 任务时限/OCR 耗尽等终止异常必须上抛：否则会把可能仍停在攻略面板的
@@ -7303,14 +7403,14 @@ class CurrencyWars:
                     matches += 1
                     if loop:
                         self._loop_matches += 1
-                    # 对局内读推荐攻略（配置开关启用时）：推荐攻略只在「对局内书本图标」面板里，
-                    # 按当前阵容动态推荐。首页「攻略大全」是另一个面板（只有热门榜），读不到推荐。
-                    # 开新局时挂 pending，等 _play 第一次进入备战页(1-1，还没买卡)时读并覆盖阵容。
-                    # 接管/续局阵容已成型，不换攻略。
-                    # 用 _start_match_sent 而非 took_over：从首页/模式菜单恢复 1-1 存档时
-                    # took_over 还是 False，但 _enter_with_recovery 走的是 _resume_saved_match，
-                    # 只有真点「开始对局」才会置 _start_match_sent=True。
-                    self._inmatch_guide_pending = self._inmatch_guide_enabled() and self._start_match_sent
+                    # 开新局时挂 pending；若显式指定了热门攻略筛选目标，续局仍在 1-1 时也允许触发。
+                    # 真正执行时在 _prepare 中仍有 stage == "1-1" 保护，已成型中后期棋盘不会被覆盖。
+                    guide_filter = self._inmatch_guide_filter()
+                    if guide_filter is not None:
+                        log.info(f"货币战争局内攻略筛选已启用：{guide_filter.summary()}")
+                    self._inmatch_guide_pending = self._inmatch_guide_enabled() and (
+                        self._start_match_sent or guide_filter is not None or self._inmatch_guide_apply_enabled()
+                    )
                     frame = self._play_with_restarts(frame)
                     if self.result is None:
                         log.warning("已离开对局，整局胜负仍待核对")

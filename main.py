@@ -185,6 +185,31 @@ def parse_args():
         metavar=('RUN_ID', 'ACTION'),
         help='向运行中的任务发送 pause / resume / stop，轮流运行另支持 skip（RUN_ID 可用 current）'
     )
+    agent.add_argument(
+        '--cw-guide-bond',
+        metavar='BOND',
+        help='仅本次货币战争生效：局内按羁绊筛选热门攻略（如 幻月游戏 或 5幻月游戏）'
+    )
+    agent.add_argument(
+        '--cw-guide-char',
+        metavar='CHARACTER',
+        help='仅本次货币战争生效：局内按角色筛选热门攻略（如 景元）'
+    )
+    agent.add_argument(
+        '--cw-guide-code',
+        metavar='CODE',
+        help='仅本次货币战争生效：在「热门攻略 → 输入攻略码」导入攻略码并实机应用'
+    )
+    agent.add_argument(
+        '--cw-guide-mine',
+        metavar='TARGET',
+        help='仅本次货币战争生效：在「我的阵容」按编号（1-10）或标题关键词应用阵容'
+    )
+    agent.add_argument(
+        '--cw-guide-apply',
+        action='store_true',
+        help='仅本次货币战争生效：局内读取攻略后同时点击游戏内「应用攻略」并处理装备追踪弹窗'
+    )
     # 内部参数：未提权入口把任务交给管理员进程时传入的运行编号
     agent.add_argument('--account', metavar='UID/名称/all', help='指定本地账号或全部参与轮流的账号')
     agent.add_argument('--account-timeout', type=int, default=8 * 60 * 60, help=argparse.SUPPRESS)
@@ -201,6 +226,24 @@ def parse_args():
     optional.add_argument('--scheduled', action='store_true', help=argparse.SUPPRESS)
     optional.add_argument('--self-check-ocr', metavar='IMAGE_PATH', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    guide_selectors = [
+        name for name, val in (
+            ("--cw-guide-bond", args.cw_guide_bond),
+            ("--cw-guide-char", args.cw_guide_char),
+            ("--cw-guide-code", args.cw_guide_code),
+            ("--cw-guide-mine", args.cw_guide_mine),
+        ) if val is not None
+    ]
+    if len(guide_selectors) > 1:
+        parser.error(f"{' 与 '.join(guide_selectors)} 不能同时指定")
+    for flag_name, raw_val in (
+        ("--cw-guide-bond", args.cw_guide_bond),
+        ("--cw-guide-char", args.cw_guide_char),
+        ("--cw-guide-code", args.cw_guide_code),
+        ("--cw-guide-mine", args.cw_guide_mine),
+    ):
+        if raw_val is not None and (not raw_val.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_val)):
+            parser.error(f"{flag_name} 需要有效的参数")
     if args.account is not None and (not args.account.strip() or any(ord(c) < 32 for c in args.account)):
         parser.error("--account 需要有效的 UID 或名称")
     if args.account_timeout <= 0:
@@ -340,6 +383,24 @@ if args.non_interactive:
     os.environ["MARCH7TH_NON_INTERACTIVE"] = "1"
 if args.after_finish:
     os.environ["MARCH7TH_AFTER_FINISH"] = args.after_finish
+if args.cw_guide_bond:
+    os.environ["M7A_INMATCH_GUIDE_BOND"] = args.cw_guide_bond.strip()
+    for _k in ("M7A_INMATCH_GUIDE_CHAR", "M7A_INMATCH_GUIDE_CODE", "M7A_INMATCH_GUIDE_MINE"):
+        os.environ.pop(_k, None)
+elif args.cw_guide_char:
+    os.environ["M7A_INMATCH_GUIDE_CHAR"] = args.cw_guide_char.strip()
+    for _k in ("M7A_INMATCH_GUIDE_BOND", "M7A_INMATCH_GUIDE_CODE", "M7A_INMATCH_GUIDE_MINE"):
+        os.environ.pop(_k, None)
+elif args.cw_guide_code:
+    os.environ["M7A_INMATCH_GUIDE_CODE"] = args.cw_guide_code.strip()
+    for _k in ("M7A_INMATCH_GUIDE_BOND", "M7A_INMATCH_GUIDE_CHAR", "M7A_INMATCH_GUIDE_MINE"):
+        os.environ.pop(_k, None)
+elif args.cw_guide_mine:
+    os.environ["M7A_INMATCH_GUIDE_MINE"] = args.cw_guide_mine.strip()
+    for _k in ("M7A_INMATCH_GUIDE_BOND", "M7A_INMATCH_GUIDE_CHAR", "M7A_INMATCH_GUIDE_CODE"):
+        os.environ.pop(_k, None)
+if args.cw_guide_apply:
+    os.environ["M7A_INMATCH_GUIDE_APPLY"] = "1"
 
 
 import atexit

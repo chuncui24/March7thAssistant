@@ -905,6 +905,30 @@ class Frame:
         slots = self.field_slots()
         return bool(slots and self.field_count_matches(slots))
 
+    def offer_recommended(self, x: int) -> bool:
+        """检测商店卡面左上角的橙色圆底书本推荐角标（实测坐标 + 四象限深底对称 + 紧 HSV）。"""
+        crop = self.crop((x + 7, 61, x + 60, 114))
+        if crop.shape[0] < 40 or crop.shape[1] < 40:
+            return False
+        hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
+        h, s, v = cv2.split(hsv)
+        mh, mw = v.shape[0] // 2, v.shape[1] // 2
+        quad_dark = (
+            int((v[:mh, :mw] < 85).sum()),
+            int((v[:mh, mw:] < 85).sum()),
+            int((v[mh:, :mw] < 85).sum()),
+            int((v[mh:, mw:] < 85).sum()),
+        )
+        if min(quad_dark) < 70:
+            return False
+        orange = int(((h >= 10) & (h <= 26) & (s >= 135) & (v >= 155)).sum())
+        return orange >= 220
+
+    @cached_property
+    def recommended_offer_columns(self) -> frozenset[int]:
+        """返回带有原生攻略推荐角标的商店栏位索引（0..4）。"""
+        return frozenset(index for index in range(5) if self.offer_recommended(367 + 269 * index))
+
     @cached_property
     def offers(self) -> tuple[Offer, ...]:
         offers = []
@@ -1235,7 +1259,7 @@ class Frame:
 
         def valid(text):
             return re.fullmatch(EMPLOYEE_NAME, text or "") and text not in (
-                "备战阶段", "试用", "试用角色", "装备追踪中", "角色详情", "前台", "后台", "前后台",
+                "备战阶段", "试用", "试用角色", "装备追踪中", "追踪中", "角色详情", "前台", "后台", "前后台",
             )
 
         names = {label.text for label in self.texts(area) if valid(label.text)}
@@ -1518,8 +1542,8 @@ class Frame:
 
     def _inventory_column(self, x: int) -> tuple[Point, ...]:
         positions = []
-        # 追踪条会把装备列整体下移约 23 像素。
-        start = 271 if self.has("装备追踪中", area=(1695, 99, 1900, 148)) else 248
+        # 追踪条会把装备列整体下移约 23 像素；打开商店时左侧「装备」二字可能被遮挡而仅剩「追踪中」。
+        start = 271 if self.has("装备追踪中", "追踪中", area=(1695, 99, 1900, 148), contains=True) else 248
         for y in range(start, start + 77 * 6, 77):
             edges = []
             for top, bottom in ((y - 43, y - 25), (y + 28, y + 45)):
