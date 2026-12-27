@@ -7748,6 +7748,33 @@ class CurrencyWars:
             return True
         return bool(cfg.get_value("currencywars_inmatch_guide", False))
 
+    @staticmethod
+    def _trailblazer_aliases():
+        """读取自定义开拓者昵称（支持环境变量 M7A_CW_TRAILBLAZER_NAME 或配置 currencywars_trailblazer_name）。"""
+        import os as _os
+        raw = _os.environ.get("M7A_CW_TRAILBLAZER_NAME") or cfg.get_value("currencywars_trailblazer_name", "") or ""
+        return frozenset(item.strip() for item in str(raw).replace("，", ",").split(",") if item.strip())
+
+    @staticmethod
+    def _role_path_overrides():
+        """预留开拓者与三月七命途映射钩子，后续按策略需要启用。"""
+        import os as _os
+        mapping = {}
+        tb_path = (_os.environ.get("M7A_CW_TRAILBLAZER_PATH") or cfg.get_value("currencywars_trailblazer_path", "") or "").strip()
+        m7_path = (_os.environ.get("M7A_CW_MARCH7TH_PATH") or cfg.get_value("currencywars_march7th_path", "") or "").strip()
+        if tb_path:
+            mapping["开拓者"] = tb_path
+        if m7_path:
+            mapping["三月七"] = m7_path
+        return mapping
+
+    def _is_excluded_trailblazer_name(self, name):
+        """判断 OCR 读出的角色名是否为自定义开拓者昵称（避免被误吸收入阵容）。"""
+        if not name:
+            return False
+        aliases = self._trailblazer_aliases()
+        return name in aliases
+
     def _absorb_native_recommended_offers(self, frame, board, shop_board, offers):
         """将商店中带原生攻略橙书角标、但尚未进入阵容名单的角色补全到 lineup。
 
@@ -7772,7 +7799,8 @@ class CurrencyWars:
         key_supports = set(lineup.key_supports)
         added = []
         for offer in offers:
-            if offer.column not in recommended_cols or offer.name in strategy.SPECIAL or offer.name in existing:
+            if (offer.column not in recommended_cols or offer.name in strategy.SPECIAL
+                    or offer.name in existing or self._is_excluded_trailblazer_name(offer.name)):
                 continue
             existing.add(offer.name)
             added.append((offer.column + 1, offer.name))
@@ -7817,6 +7845,15 @@ class CurrencyWars:
             if guide_filter is not None and guide_filter.kind == "mine":
                 ok = apply_my_lineup(auto, log, guide_filter, track_equip=True)
                 log.info(f"对局内「我的阵容」应用结果：{ok}（目标={guide_filter.name}）")
+                if ok:
+                    fresh, info = read_and_build_lineup(auto, log, guide_filter=None, apply_in_game=False)
+                    if fresh is not None:
+                        self.lineup = fresh
+                        self.default_strategy = False
+                        self.slot_cache.clear()
+                        self.equipment_checks.clear()
+                        self.equipment_focus = None
+                        log.info(f"已从「我的阵容」应用后刷新阵容：核心={fresh.cores}")
                 return self._observe()
             apply_in_game = self._inmatch_guide_apply_enabled() or (
                 guide_filter is not None and guide_filter.kind == "code"

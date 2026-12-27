@@ -570,3 +570,53 @@ def test_pick_my_lineup_action_by_index_and_keyword():
 
     f_miss = dg.parse_guide_filter("mine", "不存在")
     assert dg._pick_my_lineup_action(texts, f_miss) == (None, None)
+
+def test_trailblazer_nickname_excluded_and_path_hook_reserved(monkeypatch):
+    from tasks.weekly import currency_wars_strategy as strategy
+    monkeypatch.setenv("M7A_CW_TRAILBLAZER_NAME", "TestTB,AltTB")
+    monkeypatch.setenv("M7A_CW_TRAILBLAZER_PATH", "记忆")
+    monkeypatch.setenv("M7A_CW_MARCH7TH_PATH", "巡猎")
+    base_lineup = strategy.Lineup(
+        cores=("绯英",), front=("绯英",), back=(), stars=(("绯英", 3),),
+        compatible_front=frozenset(("绯英",)), guide_front=frozenset(("绯英",)),
+        combo=frozenset(("绯英",)),
+    )
+    war = cw.CurrencyWars()
+    war.lineup = base_lineup
+    war.default_strategy = False
+    assert war._is_excluded_trailblazer_name("TestTB") is True
+    assert war._is_excluded_trailblazer_name("绯英") is False
+    assert war._role_path_overrides() == {"开拓者": "记忆", "三月七": "巡猎"}
+    slots = (strategy.Slot("bench", 0, (389, 910), False, None),)
+    board = strategy.Board(stage="1-2", gold=20, hp=100, used=0, capacity=4, level=4, exp=(2, 6), slots=slots, lineup=base_lineup)
+    offers = (strategy.Offer("TestTB", 2, (1280, 194), 3, True, True),)
+    fake_frame = MagicMock()
+    fake_frame.recommended_offer_columns = frozenset({3})
+    _, updated_shop = war._absorb_native_recommended_offers(fake_frame, board, board, offers)
+    assert "TestTB" not in updated_shop.lineup.preferences
+
+
+def test_apply_inmatch_guide_mine_refreshes_lineup(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setenv("M7A_INMATCH_GUIDE_MINE", "2")
+    for k in ("M7A_INMATCH_GUIDE_CODE", "M7A_INMATCH_GUIDE_BOND", "M7A_INMATCH_GUIDE_CHAR"): 
+        monkeypatch.delenv(k, raising=False)
+    war = cw.CurrencyWars()
+    war.default_strategy = True
+    war.slot_cache["old"] = "x"
+    war.equipment_checks["old"] = "y"
+    war.equipment_focus = "那刻夏"
+    fresh_lineup = SimpleNamespace(cores=("翡翠",), emblems=())
+    fake_frame = MagicMock()
+    war._observe = MagicMock(return_value=fake_frame)
+    with patch("dynamic_guide.apply_my_lineup", return_value=True) as mock_apply, \
+         patch("dynamic_guide.read_and_build_lineup", return_value=(fresh_lineup, {"title": "我的阵容2"})) as mock_read:
+        out = war._apply_inmatch_guide(fake_frame)
+    assert out is fake_frame
+    assert mock_apply.call_count == 1
+    mock_read.assert_called_once()
+    assert war.lineup is fresh_lineup
+    assert war.default_strategy is False
+    assert war.slot_cache == {}
+    assert war.equipment_checks == {}
+    assert war.equipment_focus is None
