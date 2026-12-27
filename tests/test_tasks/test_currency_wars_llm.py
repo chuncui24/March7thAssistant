@@ -346,7 +346,8 @@ class CurrencyWarsLlmTests(unittest.TestCase):
             "prefer_choices": ("选项A",),
             "prefer_supplies": (),
         }
-        with patch.object(cw_llm, "_http_post_json", return_value=response) as post, \
+        with patch.dict(os.environ, {"M7A_CW_RAG_ENABLED": "0"}), \
+                patch.object(cw_llm, "_http_post_json", return_value=response) as post, \
                 patch.object(cw_llm, "log") as log:
             advice = cw_llm.advise(
                 "shop", state={"gold": 12}, candidates=candidates, allowed=allowed

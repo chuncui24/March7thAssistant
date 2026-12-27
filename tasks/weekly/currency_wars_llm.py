@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from module.logger import log
+from tasks.weekly import currency_wars_rag as cw_rag
 from tasks.weekly import currency_wars_strategy as strategy
 
 ADVICE_FIELDS = (
@@ -60,12 +61,14 @@ _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, "Advice"]] = {}
 _LAST_CALL_AT: float | None = None
 _COOLDOWN_UNTIL: float = 0.0
+_LAST_RAG_STATS: dict[str, Any] = {}
 _ENV_CACHE: dict[str, tuple[int, int, tuple[tuple[str, str], ...]]] = {}
 _NOW = time.monotonic
 
 SYSTEM_PROMPT = """你是《崩坏：星穹铁道》货币战争模式的辅助决策器。
-根据用户给出的当前状态、跨步计划（plan_state）、可见候选列表和策略语料，给出“叠加在现有策略之上的优先顺序与受限宏观建议”。
+根据用户给出的当前状态、跨步计划（plan_state）、可见候选列表、可选的实时检索数据（rag_context）和策略语料，给出“叠加在现有策略之上的优先顺序与受限宏观建议”。
 你只做建议，不执行操作，不创造候选列表之外的名称，不给出绕过安全规则或硬性上限的选项。
+如果提供了 rag_context，其中是按当前候选检索到的官方实时数值与羁绊进度，请在遵守安全规则的前提下优先参考。
 只输出一个严格 JSON 对象，不要输出 Markdown 或解释文字。
 基础字段为：
 {"prefer_characters":[],"prefer_choices":[],"prefer_supplies":[],"prefer_halos":[],"prefer_emblems":[],"prefer_equip":[],"plan":"","explanation":"","reason":""}
@@ -163,12 +166,19 @@ class Advice:
 
 def reset_runtime() -> None:
     """清空缓存与限流状态（测试或开新局时使用）。"""
-    global _LAST_CALL_AT, _COOLDOWN_UNTIL
+    global _LAST_CALL_AT, _COOLDOWN_UNTIL, _LAST_RAG_STATS
     with _LOCK:
         _CACHE.clear()
         _LAST_CALL_AT = None
         _COOLDOWN_UNTIL = 0.0
+        _LAST_RAG_STATS = {}
     _ENV_CACHE.clear()
+
+
+def last_rag_stats() -> dict[str, Any]:
+    """返回最近一次 advise 调用的 RAG 检索统计副本。"""
+    with _LOCK:
+        return dict(_LAST_RAG_STATS)
 
 
 def redact(text: Any, api_key: str = "") -> str:
@@ -993,11 +1003,53 @@ def _http_post_json(url: str, payload: dict[str, Any], *, api_key: str, timeout:
     return json.loads(raw.decode("utf-8"))
 
 
+_RAG_CORPUS_KEEP_KEYS: dict[str, tuple[str, ...]] = {
+    "halo": ("a820_unsafe_halos",),
+    "halo_refresh": ("a820_unsafe_halos",),
+    "investment": (
+        "investment_whitelist",
+        "investment_blacklist",
+        "investment_restrictions",
+        "event_risks",
+        "safe_benefits",
+    ),
+    "choice": (
+        "investment_whitelist",
+        "investment_blacklist",
+        "investment_restrictions",
+        "event_risks",
+        "safe_benefits",
+    ),
+    "environment": ("neutral_environments",),
+    "supply": ("supply_items", "a820_supply_items"),
+    "reward_equip": ("supply_items", "a820_supply_items"),
+    "emblem": ("emblem_preferences", "a820_emblem_preferences"),
+    "shop": ("healers", "sustain", "special"),
+    "recruit": ("healers", "sustain", "special"),
+    "bench_sell": ("healers", "sustain", "special"),
+    "protagonist": ("healers", "sustain", "special"),
+}
+
+
+def trim_corpus_for_decision(
+    decision: str,
+    corpus: dict[str, Any],
+    *,
+    rag_active: bool,
+) -> dict[str, Any]:
+    """在 RAG 生效时按决策点裁剪语料，仅保留必需的安全/约束字段。"""
+    if not rag_active:
+        return corpus
+    keep_keys = _RAG_CORPUS_KEEP_KEYS.get(str(decision or "").strip().lower(), ())
+    return {key: corpus[key] for key in keep_keys if key in corpus}
+
+
 def _build_payload(decision: str, state: dict[str, Any], candidates: list[dict[str, Any]],
                    allowed: dict[str, tuple[str, ...]], corpus: dict[str, Any],
-                   settings: Settings) -> dict[str, Any]:
+                   settings: Settings,
+                   rag_context: dict[str, Any] | None = None) -> dict[str, Any]:
     goal = parse_session_goal(settings.goal)
-    user_data = {
+    user_data: dict[str, Any] = {
         "decision": decision,
         "goal": goal.text or "在保证阵容成型和生存的前提下，选择当前最有价值的选项。",
         "goal_plan": goal.as_dict() if goal.text else {},
@@ -1013,8 +1065,11 @@ def _build_payload(decision: str, state: dict[str, Any], candidates: list[dict[s
             "受限宏观字段（shop_refresh/buy_exp/gold_floor/sell_bench/halo_refresh/halo_refresh_limit/economy_mode）仅在需要调整时填写，最终执行仍受硬安全规则约束。",
             "plan 说明本步策略调整，explanation 说明具体操作或排序依据；plan_state 记录跨步计划与近期执行结果。",
             "goal_plan 是用户运行前输入目标的结构化解析；与安全规则冲突时以安全规则和 allowed 可见候选为准。",
+            "如果存在 rag_context，其内容为按当前候选检索到的官方实时数值与羁绊进度，优先参考。",
         ],
     }
+    if rag_context:
+        user_data["rag_context"] = rag_context
     payload: dict[str, Any] = {
         "model": settings.model,
         "messages": [
@@ -1036,7 +1091,7 @@ def advise(decision: str, *, state: dict[str, Any] | None, candidates,
            allowed: dict[str, tuple[str, ...]] | None = None,
            corpus: dict[str, Any] | None = None) -> Advice | None:
     """请求一次 LLM 叠加建议；失败、冷却或未启用时返回 None。"""
-    global _LAST_CALL_AT, _COOLDOWN_UNTIL
+    global _LAST_CALL_AT, _COOLDOWN_UNTIL, _LAST_RAG_STATS
     settings = get_settings()
     if not is_enabled(settings):
         return None
@@ -1047,6 +1102,21 @@ def advise(decision: str, *, state: dict[str, Any] | None, candidates,
     if not any(allowed_map.values()):
         return None
     corpus_data = corpus if corpus is not None else build_corpus()
+    goal_obj = parse_session_goal(settings.goal)
+    rag_context: dict[str, Any] = {}
+    rag_stats: dict[str, Any] = {"enabled": False, "hits": 0, "misses": 0, "chars": 0, "elapsed_ms": 0.0}
+    rag_ver = "unavailable"
+    try:
+        rag_context, rag_stats = cw_rag.retrieve(decision, state or {}, normalized, goal=goal_obj)
+        rag_ver = cw_rag.index_version()
+    except Exception:  # noqa: BLE001 - RAG 故障必须静默降级
+        rag_context = {}
+        rag_stats = {"enabled": False, "hits": 0, "misses": 0, "chars": 0, "elapsed_ms": 0.0, "reason": "error"}
+        rag_ver = "error"
+    rag_active = bool(rag_stats.get("enabled"))
+    trimmed_corpus = trim_corpus_for_decision(decision, corpus_data, rag_active=rag_active)
+    with _LOCK:
+        _LAST_RAG_STATS = dict(rag_stats)
     cache_state = {
         k: v for k, v in (state or {}).items()
         if k not in ("history", "plan_state")
@@ -1054,7 +1124,8 @@ def advise(decision: str, *, state: dict[str, Any] | None, candidates,
     key_source = json.dumps(
         {"decision": decision, "state": cache_state, "candidates": normalized,
          "allowed": allowed_map, "model": settings.model, "goal": settings.goal,
-         "thinking": settings.thinking, "reasoning_effort": settings.reasoning_effort},
+         "thinking": settings.thinking, "reasoning_effort": settings.reasoning_effort,
+         "rag_enabled": rag_active, "rag_version": rag_ver},
         ensure_ascii=False, sort_keys=True, default=str,
     )
     cache_key = hashlib.sha256(key_source.encode("utf-8")).hexdigest()
@@ -1069,7 +1140,10 @@ def advise(decision: str, *, state: dict[str, Any] | None, candidates,
             return None
         _LAST_CALL_AT = now
     try:
-        payload = _build_payload(decision, state or {}, normalized, allowed_map, corpus_data, settings)
+        payload = _build_payload(
+            decision, state or {}, normalized, allowed_map, trimmed_corpus, settings,
+            rag_context=rag_context if rag_active else None,
+        )
         response = _http_post_json(
             chat_completions_url(settings.base_url), payload,
             api_key=settings.api_key, timeout=settings.timeout,
