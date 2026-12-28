@@ -885,3 +885,17 @@ def test_shop_llm_gate_triggers_on_checkpoint_and_hp_anomaly(war, monkeypatch):
     # 5) 显式关闭门控 -> 总是放行
     monkeypatch.setenv("M7A_CW_LLM_SHOP_GATE", "0")
     assert war.war._should_llm_intervene_shop(b_ok, s_ok, ()) == (True, "gate_disabled")
+
+def test_llm_state_includes_guide_context_and_recent_issues(war):
+    from types import SimpleNamespace
+    lineup = SimpleNamespace(cores=("翡翠",), emblems=("奇兽花园星徽",), search_levels=(7,), target_level=8)
+    war.war._set_guide_context(lineup, {"title": "7奇兽花园6仙舟舰队", "applied_in_game": True})
+    war.war._record_action_issue("equip_recommend_not_opened", "克拉拉的装备推荐未打开", stage="3-5")
+    war.war._record_action_issue("equip_recommend_not_opened", "克拉拉的装备推荐未打开(重试)", stage="3-5")
+    state = war.war._llm_state(decision="shop")
+    assert state["guide"]["title"] == "7奇兽花园6仙舟舰队"
+    assert state["guide"]["cores"] == ["翡翠"]
+    assert state["guide"]["applied_in_game"] is True
+    assert len(state["recent_issues"]) == 1
+    assert state["recent_issues"][0]["kind"] == "equip_recommend_not_opened"
+    assert state["recent_issues"][0]["stage"] == "3-5"

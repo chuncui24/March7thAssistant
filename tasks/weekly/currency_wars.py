@@ -389,6 +389,8 @@ class CurrencyWars:
         self._llm_plan = cw_llm.PlanState()
         self._llm_shop_page_cache = None
         self._llm_last_shop_hp = None
+        self._guide_context = None
+        self._recent_action_issues = []
         self.supply_attempted: dict[int, tuple[int, int] | None] = {}
         self._reset_supply()
 
@@ -1680,9 +1682,9 @@ class CurrencyWars:
     def _close_detail(self, frame):
         closed = lambda f: f.page in (Page.BOARD, Page.BENCH_FULL) or f.page in PREP_OVERLAYS
         try:
-            return self._click_to(frame, lambda f: (12, 12), closed, "未退出角色详情", seconds=7)
-        except CurrencyWarsReadTimeout:
-            log.debug("点击 (12, 12) 未退出角色详情，改用 ESC 兜底关闭")
+            return self._click_to(frame, lambda f: (480, 300), closed, "未退出角色详情", seconds=5, attempts=2)
+        except (CurrencyWarsReadTimeout, CurrencyWarsReceiptTimeout):
+            log.debug("点击 (480, 300) 未退出角色详情，改用 ESC 兜底关闭")
             auto.press_key("esc")
             return self._expect(closed, 5, "ESC 兜底后未退出角色详情")
 
@@ -3484,11 +3486,16 @@ class CurrencyWars:
         try:
             frame = self._click_to(
                 frame, lambda f: ui.point(f.find(*ui.DETAIL_RECOMMEND, area=ui.DETAIL_EQUIP)),
-                lambda f: f.page == Page.EQUIPMENT or f.page in PREP_OVERLAYS,
+                lambda f: (
+                    f.page == Page.EQUIPMENT
+                    or f.page in PREP_OVERLAYS
+                    or (f.page == Page.DETAIL and (f.find("推荐装备") is not None or f.find("攻略推荐") is not None))
+                ),
                 "未打开装备推荐", seconds=6,
             )
         except CurrencyWarsRecoverable:
             log.info(f"{slot.unit.name}的装备推荐未打开，继续检查其他角色")
+            self._record_action_issue("equip_recommend_not_opened", f"{slot.unit.name}的装备推荐未打开", stage=frame.stage)
             current = self.frame
             if current and current.page == Page.DETAIL and current.stage == stage:
                 return self._close_detail(current)
@@ -4672,8 +4679,30 @@ class CurrencyWars:
             pass
         return goal
 
+    def _record_action_issue(self, kind, detail, *, stage=None):
+        """记录最近发生的执行失败/受阻摘要（去重保留最近 5 条），透传给 LLM。"""
+        entry = {"stage": stage or getattr(self.last_board, "stage", None), "kind": kind, "detail": str(detail)[:120]}
+        self._recent_action_issues = [
+            item for item in self._recent_action_issues
+            if not (item.get("stage") == entry["stage"] and item.get("kind") == entry["kind"])
+        ][-4:] + [entry]
+
+    def _set_guide_context(self, lineup, info=None, *, applied_in_game=False):
+        self._guide_context = {
+            "title": (info.get("title") if isinstance(info, dict) else None),
+            "cores": list(getattr(lineup, "cores", ()) or ()),
+            "emblems": list(getattr(lineup, "emblems", ()) or ()),
+            "search_levels": list(getattr(lineup, "search_levels", ()) or ()),
+            "target_level": getattr(lineup, "target_level", None),
+            "applied_in_game": bool(applied_in_game or (isinstance(info, dict) and info.get("applied_in_game"))),
+        }
+
     def _llm_state(self, frame=None, *, extra=None, decision=None):
         state = {"mode": self.mode, "default_strategy": bool(self.default_strategy)}
+        if self._guide_context:
+            state["guide"] = dict(self._guide_context)
+        if self._recent_action_issues:
+            state["recent_issues"] = [dict(item) for item in self._recent_action_issues[-5:]]
         if frame is not None:
             for attr in ("choice", "stage"):
                 try:
@@ -4747,7 +4776,7 @@ class CurrencyWars:
             catalog["investment_priority"] = cfg.get_value("currencywars_investment_priority", "strategy")
         except Exception:
             pass
-        if self.shop_catalog is not None:
+        if self.shop_catalog is not None and (not state.get("stage") or self.shop_catalog.stage == state.get("stage")):
             try:
                 catalog["shop"] = {
                     "stage": self.shop_catalog.stage,
@@ -7715,6 +7744,8 @@ class CurrencyWars:
         self._llm_plan.reset()
         self._llm_shop_page_cache = None
         self._llm_last_shop_hp = None
+        self._guide_context = None
+        self._recent_action_issues.clear()
 
     @staticmethod
     def _inmatch_guide_filter():
@@ -7853,6 +7884,7 @@ class CurrencyWars:
                         self.slot_cache.clear()
                         self.equipment_checks.clear()
                         self.equipment_focus = None
+                        self._set_guide_context(fresh, info, applied_in_game=True)
                         log.info(f"已从「我的阵容」应用后刷新阵容：核心={fresh.cores}")
                 return self._observe()
             apply_in_game = self._inmatch_guide_apply_enabled() or (
@@ -7869,6 +7901,7 @@ class CurrencyWars:
                 self.slot_cache.clear()
                 self.equipment_checks.clear()
                 self.equipment_focus = None
+                self._set_guide_context(fresh, info, applied_in_game=apply_in_game)
                 source = f"热门攻略筛选（{guide_filter.summary()}）" if guide_filter else "推荐攻略第一条"
                 extra = []
                 if fresh.emblems:
