@@ -300,6 +300,12 @@ def _serialize_frame(
         warnings.append("orbs_available")
     if page_str in ("备战席已满", "备战席溢出"):
         warnings.append("bench_full")
+    if "orbs_available" in warnings and "bench_full" not in warnings:
+        warnings.append("collect_orbs_now")
+    stage_str = getattr(frame, "stage", "") or ""
+    gold_val = getattr(frame, "gold", None)
+    if stage_str in ("3-6", "3-7") and isinstance(gold_val, (int, float)) and gold_val >= 10:
+        warnings.append("all_in_endgame")
     if bench:
         occ = sum(1 for s in bench if s.get("occupied"))
         if occ >= len(bench):
@@ -675,10 +681,16 @@ class CurrencyWarsBridge:
                         except Exception as exc:
                             steps.append(f"orbs_error:{type(exc).__name__}")
 
-                    # 2. 扫盘
+                    # 2. 扫盘（单步容错，失败不中断）
                     board = None
                     if hasattr(war, "_read_board"):
-                        frame, board = war._read_board(frame)
+                        try:
+                            frame, board = war._read_board(frame)
+                        except Exception as exc:
+                            steps.append(f"scan_board_error:{type(exc).__name__}")
+                            board = getattr(war, "last_board", None)
+                            if board is not None and getattr(board, "stage", None) != getattr(frame, "stage", None):
+                                board = None
                     if board is None:
                         steps.append("scan_board:none")
                         state = _serialize_frame(frame, war=war)
