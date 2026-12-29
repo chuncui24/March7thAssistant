@@ -375,6 +375,28 @@ class CurrencyWarsRagTests(unittest.TestCase):
         self.assertIn("lineups", err_user["corpus"])
         self.assertFalse(cw_llm.last_rag_stats()["enabled"])
 
+    def test_optional_aliases_and_strategy_notes(self):
+        # 实时索引目录包含 aliases.json 与 strategy_notes.json
+        ctx_role, stats_role = cw_rag.retrieve("shop", {"stage": "1-1"}, [{"name": "水鸟"}])
+        self.assertTrue(stats_role["enabled"])
+        self.assertGreaterEqual(stats_role["hits"], 1)
+        self.assertIn("strategy_tips", ctx_role)
+        self.assertLessEqual(stats_role["chars"], 900)
+
+        ctx_item, stats_item = cw_rag.retrieve("supply", {"stage": "1-4"}, [{"name": "花环"}])
+        self.assertTrue(stats_item["enabled"])
+        self.assertGreaterEqual(stats_item["hits"], 1)
+        self.assertIn("strategy_tips", ctx_item)
+
+        ctx_halo, stats_halo = cw_rag.retrieve("halo", {"stage": "1-9"}, [{"name": "逐日"}])
+        self.assertTrue(stats_halo["enabled"])
+        self.assertIn("strategy_tips", ctx_halo)
+
+        # shop_refresh 仍须遵守 MINIMAL_DECISION_MAX_CHARS (250)
+        _, stats_min = cw_rag.retrieve("shop_refresh", {"stage": "1-1"}, [])
+        self.assertTrue(stats_min["enabled"])
+        self.assertLessEqual(stats_min["chars"], cw_rag.MINIMAL_DECISION_MAX_CHARS)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12558,3 +12558,54 @@ def test_default_swap_history_preserves_new_deployments(monkeypatch, world, chan
                      "新角色" if change == "new_card" else "云璃")
     assert state.frame.cards[outgoing] == expected_name
     assert not state.clicks and not state.keys
+
+
+def test_a820_halo_score_blocks_arrogant_giant():
+    current = board(slot("front", 0, CORE), stage="2-7", hp=80, gold=20, used=1, capacity=4,
+                    lineup=policy.LINEUPS[policy.A820_ANAXA])
+    assert "高傲巨人" in policy.A820_UNSAFE_HALOS
+    assert policy.a820_halo_score("高傲巨人", CORE, current, 20) == 0
+
+
+def test_a820_equipment_does_not_lock_unowned_late_roles_in_plane_one():
+    from tasks.weekly.currency_wars_equipment import Equipment, EquipmentOption, equipment_order
+
+    carry = slot("front", 0, replace(CORE, equipment=2))
+    sparkle = slot("front", 1, policy.Unit("花火", True, True, 1, equipment=0))
+    inventory = ("光能电池", "光能电池", "和平手枪")
+    sail = EquipmentOption(sparkle, Equipment("蓄能帆", ("光能电池", "和平手枪")), ())
+
+    early = board(carry, sparkle, stage="1-4", hp=85, used=2, capacity=4,
+                  lineup=policy.LINEUPS[policy.A820_ANAXA])
+    assert equipment_order(early, (sail,), inventory=inventory) == (sail,)
+
+    plane_two = replace(early, stage="2-1")
+    assert equipment_order(plane_two, (sail,), inventory=inventory) == ()
+
+    with_cyrene = board(carry, sparkle, slot("bench", 0, policy.Unit("昔涟", True, False, 1, equipment=0)),
+                        stage="1-4", hp=85, used=2, capacity=4,
+                        lineup=policy.LINEUPS[policy.A820_ANAXA])
+    assert equipment_order(with_cyrene, (sail,), inventory=inventory) == ()
+
+
+def test_a820_interest_reserve_clears_on_plane_three_low_hp_and_heavy_damage():
+    plane_three = board(slot("front", 0, CORE), stage="3-2", final_node="3-7", hp=45, gold=40,
+                        used=1, capacity=4, lineup=policy.LINEUPS[policy.A820_ANAXA])
+    assert policy.a820_interest_reserve(plane_three) == 0
+
+    heavy_hit = board(slot("front", 0, CORE), stage="2-3", final_node="3-7", hp=52, gold=40,
+                      recent_damage=16, used=1, capacity=4, lineup=policy.LINEUPS[policy.A820_ANAXA])
+    assert policy.a820_interest_reserve(heavy_hit) == 0
+
+
+def test_a820_purchase_preserves_interest_for_unplayable_endgame_card_in_plane_one():
+    lineup = policy.LINEUPS[policy.A820_ANAXA]
+    early = board(slot("front", 0, CORE), slot("front", 1, policy.Unit("花火", True, True, 1, equipment=0)),
+                  slot("front", 2, policy.Unit("星期日", True, True, 1, equipment=0)),
+                  slot("back", 0, CER), slot("bench", 0), slot("bench", 1),
+                  stage="1-3", final_node="3-7", hp=90, gold=10, used=4, capacity=4, lineup=lineup)
+    offer = policy.Offer("昔涟", 4, (0, 0), 0, front=True, back=False, stars=1)
+    assert policy.shop_purchase(early, (offer,)) is None
+
+    plane_two = replace(early, stage="2-1")
+    assert policy.shop_purchase(plane_two, (offer,)) == offer

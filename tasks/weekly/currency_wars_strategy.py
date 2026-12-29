@@ -23,7 +23,7 @@ A820_ENVIRONMENT_SCORES = {
     "光环采购": 60, "提前登场": 49, "策略大师": 52,
 }
 A820_UNSAFE_HALOS = frozenset(("闭关", "意志传承", "替罪羊", "风眼骑士", "共生战衣",
-                             "薪火相传", "炼金术", "枯海行者", "乱披风拳法", "救世主"))
+                             "薪火相传", "炼金术", "枯海行者", "乱披风拳法", "救世主", "高傲巨人"))
 
 CORE = "那刻夏"
 BACK_LEAD = "刻律德菈"
@@ -1428,6 +1428,10 @@ def a820_interest_reserve(board: Board) -> int:
     reserve = min(board.interest_cap, max(board.interest_bank, interest_tier(board.gold, board.interest_cap)))
     if board.hp is not None and board.hp <= A820_CRITICAL_HP:
         return 0
+    if _progress(board)[0] >= 3 and board.hp is not None and board.hp <= 45:
+        return 0
+    if board.recent_damage >= 15 and board.hp is not None and board.hp <= 55:
+        return 0
     if board.transition_interest_floor is not None:
         return min(reserve, board.transition_interest_floor)
     if a820_under_pressure(board):
@@ -1705,7 +1709,6 @@ def a820_halo_score(name: str | None, target: Unit | None, board: Board | None, 
         "囤金勇者": 75 if carry and (gold or 0) >= 50 and not urgent else 33,
         "战场学者": 74 if opening and not urgent else 51, "战场学者·精英": max(81 if opening and not urgent else 58, 49 + 4 * level),
         "刷新视界": 67 if opening and not urgent else 43, "刷新视界·进阶": 72 if opening and not urgent else 48,
-        "高傲巨人": 72 if core else 25,
     }.get(name)
 
 
@@ -1943,7 +1946,7 @@ def _a820_late_recruit_value(board: Board, unit: Unit, field: set[str]) -> int:
                           for source, target in plan) or _a820_needs_field_unit(board) else 106
     if name == "昔涟" and "风堇" in field:
         return 113
-    if name == "寒鸦" or name == "昔涟" and "风堇" in field:
+    if name == "寒鸦":
         return 102
     return 99 if name == "昔涟" else 91
 
@@ -2210,6 +2213,11 @@ def _a820_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
                                       and _can_deploy_to(board, unit, s.zone) for s in board.slots)
         if name in A820_ENDGAME and name != board.core and not copies and not final:
             # A natural first copy has value across nodes, even if this board has no spare field seat.
+            if (plane == 1 and not urgent and not critical and not fits_field
+                    and not _a820_recruit_plan(board, unit)):
+                if offer.cost > board.gold - economy:
+                    skip(offer, f"位面1上不了场的终阵牌保留 {economy} 金币利息")
+                    continue
             if opening_front_cost and not _can_deploy_to(board, unit, "front"):
                 if offer.cost > board.gold - opening_front_cost:
                     skip(offer, f"首张终阵牌，先保留 {opening_front_cost} 金币购买可出战前台")

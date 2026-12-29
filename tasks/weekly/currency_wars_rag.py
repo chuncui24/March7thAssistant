@@ -39,6 +39,7 @@ INDEX_FILES = (
     "augments.json",
     "spotlights.json",
 )
+OPTIONAL_INDEX_FILES = ("aliases.json", "strategy_notes.json")
 DATA_TABLES = ("roles", "traits", "items", "buffs", "augments", "spotlights")
 TRAILBLAZER_CANONICAL = "开拓者"
 TRAILBLAZER_PLACEHOLDER = "{NICKNAME}"
@@ -72,6 +73,7 @@ class _Index:
     spotlights: _Lookup
     traits_by_name: dict[str, dict[str, Any]]
     emblems_by_trait: dict[str, list[dict[str, Any]]]
+    strategy_notes_by_id: dict[str, str]
 
 
 def reset_cache() -> None:
@@ -150,6 +152,13 @@ def _compute_fingerprint(directory: Path) -> tuple[tuple[str, int, int], ...] | 
             stat = path.stat()
         except OSError:
             return None
+        parts.append((filename, stat.st_mtime_ns, stat.st_size))
+    for filename in OPTIONAL_INDEX_FILES:
+        path = directory / filename
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
         parts.append((filename, stat.st_mtime_ns, stat.st_size))
     return tuple(parts)
 
@@ -253,16 +262,76 @@ def _load_index() -> tuple[_Index | None, str]:
             if trait:
                 emblems_by_trait.setdefault(trait, []).append(entry)
 
+    # 可选挂载 aliases.json 到 roles / items 查找表（缺失或损坏时静默跳过）
+    roles_lookup = _build_lookup(raw_tables["roles"], is_roles=True)
+    items_lookup = _build_lookup(raw_tables["items"])
+    aliases_path = directory / "aliases.json"
+    if aliases_path.is_file():
+        try:
+            aliases_data = json.loads(aliases_path.read_text(encoding="utf-8"))
+            rows = aliases_data.get("aliases", []) if isinstance(aliases_data, dict) else []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                alias = str(row.get("alias", "")).strip()
+                canonical = str(row.get("canonical", "")).strip()
+                kind = str(row.get("type", "")).strip().lower()
+                if not alias or not canonical or kind not in ("role", "item"):
+                    continue
+                target_lookup = roles_lookup if kind == "role" else items_lookup
+                matched, _ = _match_lookup(canonical, target_lookup, is_role=(kind == "role"))
+                if matched is None:
+                    continue
+                alias_norm = _normalize_name(alias)
+                if alias_norm:
+                    target_lookup.alias.setdefault(alias_norm, []).append(matched)
+                    if len(alias_norm) >= FUZZY_MIN_LEN:
+                        target_lookup.key_to_entries.setdefault(alias_norm, []).append(matched)
+            roles_lookup = _Lookup(
+                exact=roles_lookup.exact,
+                norm=roles_lookup.norm,
+                alias=roles_lookup.alias,
+                keys=tuple(roles_lookup.key_to_entries.keys()),
+                key_to_entries=roles_lookup.key_to_entries,
+            )
+            items_lookup = _Lookup(
+                exact=items_lookup.exact,
+                norm=items_lookup.norm,
+                alias=items_lookup.alias,
+                keys=tuple(items_lookup.key_to_entries.keys()),
+                key_to_entries=items_lookup.key_to_entries,
+            )
+        except (OSError, ValueError, TypeError):
+            pass
+
+    # 可选加载 strategy_notes.json（缺失或损坏时静默跳过）
+    strategy_notes_by_id: dict[str, str] = {}
+    notes_path = directory / "strategy_notes.json"
+    if notes_path.is_file():
+        try:
+            notes_data = json.loads(notes_path.read_text(encoding="utf-8"))
+            if isinstance(notes_data, dict):
+                for section in ("general_rules", "s2_notes"):
+                    for note in notes_data.get(section) or ():
+                        if isinstance(note, dict):
+                            nid = str(note.get("id", "")).strip()
+                            rule = str(note.get("rule", "")).strip()
+                            if nid and rule:
+                                strategy_notes_by_id[nid] = rule
+        except (OSError, ValueError, TypeError):
+            pass
+
     index = _Index(
         version=_compute_version(manifest, fp),
-        roles=_build_lookup(raw_tables["roles"], is_roles=True),
+        roles=roles_lookup,
         traits=_build_lookup(raw_tables["traits"]),
-        items=_build_lookup(raw_tables["items"]),
+        items=items_lookup,
         buffs=_build_lookup(raw_tables["buffs"]),
         augments=_build_lookup(raw_tables["augments"]),
         spotlights=_build_lookup(raw_tables["spotlights"]),
         traits_by_name=traits_by_name,
         emblems_by_trait=emblems_by_trait,
+        strategy_notes_by_id=strategy_notes_by_id,
     )
     with _LOCK:
         _CACHED_DIR = dir_key
@@ -900,6 +969,29 @@ def retrieve(
 
         if ctx:
             ctx = _trim_to_budget(ctx, cap)
+        if index.strategy_notes_by_id and (ctx or dec in ("shop_refresh", "buy_exp")):
+            if dec in ("halo", "halo_refresh"):
+                tip_ids = ("spotlight_match_check",)
+            elif dec in ("shop", "shop_refresh", "buy_exp"):
+                tip_ids = ("hp_over_interest", "no_blind_reroll_1_1") if safe_state.get("stage") == "1-1" else ("hp_over_interest", "s2_tempo")
+            elif dec == "bench_sell":
+                tip_ids = ("bench_headroom",)
+            elif dec in ("supply", "reward_equip"):
+                tip_ids = ("slam_items_early",)
+            elif dec == "recruit":
+                tip_ids = ("s2_immediate_deploy",)
+            else:
+                tip_ids = ()
+            tips = [index.strategy_notes_by_id[tid] for tid in tip_ids if tid in index.strategy_notes_by_id]
+            if tips:
+                candidate_ctx = dict(ctx)
+                candidate_ctx["strategy_tips"] = tips
+                if _serialized_len(candidate_ctx) <= cap:
+                    ctx = candidate_ctx
+                else:
+                    candidate_ctx["strategy_tips"] = tips[:1]
+                    if _serialized_len(candidate_ctx) <= cap:
+                        ctx = candidate_ctx
         return _finish(ctx, enabled=True, hits=hits, misses=misses)
     except Exception:
         return _finish({}, enabled=False, hits=0, misses=0, reason="error")

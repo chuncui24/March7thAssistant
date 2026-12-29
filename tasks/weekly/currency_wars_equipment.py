@@ -186,7 +186,11 @@ def _a820_unfinished_guide_loadout(board: Board, options, stock: Counter):
     worn = {role: Counter(items) for role, items in loadouts.items()}
     remaining = stock.copy()
     finished = board.stage == board.final_node
+    owned_roles = {unit.name for unit in board.units}
+    early_plane = bool(board.stage and board.stage.startswith("1-"))
     for role, item in A820_GUIDE_LOADOUT:
+        if early_plane and role != board.core and role not in owned_roles:
+            continue
         loadout = worn.get(role, Counter())
         if loadout[item]:
             loadout[item] -= 1
@@ -441,9 +445,10 @@ def equipment_order(board: Board, options: tuple[EquipmentOption, ...], *, inven
                       and not any(option.slot.unit.name == "昔涟" for option in options))
         opening_late_shop = (board.level is not None and board.level >= 7
                              and (board.stage == "2-7" or board.stage.startswith("3-")))
+        early_plane = bool(board.stage and board.stage.startswith("1-"))
         battery_reserve = 0
         if len(cyrene_worn) < 3 and not (counts["永动机"] or "永动机" in cyrene_worn or final):
-            if counts["光能电池"] >= 2:
+            if counts["光能电池"] >= 2 and (cyrene_owned or not early_plane or opening_late_shop):
                 battery_reserve = 2
             elif not a820_under_pressure(board) and (cyrene_owned or opening_late_shop):
                 battery_reserve = 1

@@ -71,7 +71,13 @@ def _safe_str(value: Any) -> str:
     return str(getattr(value, "value", value))
 
 
-def _serialize_frame(frame: Any, *, screenshot_path: str | None = None) -> dict[str, Any]:
+def _serialize_frame(
+    frame: Any,
+    *,
+    screenshot_path: str | None = None,
+    war: Any = None,
+    board_obj: Any = None,
+) -> dict[str, Any]:
     if frame is None:
         return {
             "page": "unknown",
@@ -85,6 +91,7 @@ def _serialize_frame(frame: Any, *, screenshot_path: str | None = None) -> dict[
         }
 
     texts = []
+    ocr_items = []
     raw_texts = getattr(frame, "texts", None)
     if callable(raw_texts):
         try:
@@ -92,10 +99,32 @@ def _serialize_frame(frame: Any, *, screenshot_path: str | None = None) -> dict[
         except Exception:
             raw_texts = []
     for item in raw_texts or []:
-        t = item[0] if isinstance(item, (tuple, list)) and item else getattr(item, "text", str(item))
+        t = ""
+        coord = ""
+        if isinstance(item, (tuple, list)) and item:
+            t = str(item[0] or "")
+            if len(item) >= 2 and isinstance(item[1], (tuple, list)) and len(item[1]) >= 2:
+                try:
+                    coord = f"@{int(item[1][0])},{int(item[1][1])}"
+                except Exception:
+                    coord = ""
+        else:
+            t = str(getattr(item, "text", item) or "")
+            box = getattr(item, "box", None) or getattr(item, "rect", None) or getattr(item, "point", None)
+            if isinstance(box, (tuple, list)) and len(box) >= 2:
+                try:
+                    if len(box) == 4 and all(isinstance(v, (int, float)) for v in box):
+                        cx = int(box[0] + box[2] / 2) if box[2] < 800 else int((box[0] + box[2]) / 2)
+                        cy = int(box[1] + box[3] / 2) if box[3] < 800 else int((box[1] + box[3]) / 2)
+                        coord = f"@{cx},{cy}"
+                    elif all(isinstance(v, (int, float)) for v in box[:2]):
+                        coord = f"@{int(box[0])},{int(box[1])}"
+                except Exception:
+                    coord = ""
         if t:
-            texts.append(str(t))
-        if len(texts) >= 40:
+            texts.append(t)
+            ocr_items.append(f"{t}{coord}")
+        if len(texts) >= 120:
             break
 
     board: list[dict[str, Any]] = []
@@ -153,6 +182,64 @@ def _serialize_frame(frame: Any, *, screenshot_path: str | None = None) -> dict[
         pass
 
     page_str = _safe_str(getattr(frame, "page", "unknown"))
+    unit_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    if board_obj is not None:
+        for bslot in getattr(board_obj, "slots", ()) or ():
+            unit = getattr(bslot, "unit", None)
+            if unit is not None and getattr(bslot, "index", None) is not None:
+                unit_by_key[(getattr(bslot, "zone", ""), int(bslot.index))] = {
+                    "unit_name": getattr(unit, "name", "") or "",
+                    "star": getattr(unit, "stars", None),
+                    "equipment": getattr(unit, "equipment", None),
+                    "has_halo": bool(getattr(unit, "has_halo", False)),
+                }
+    elif war is not None and page_str in ("备战", "备战席已满", "备战席溢出"):
+        last_board = getattr(war, "last_board", None)
+        last_stage = getattr(last_board, "stage", "") if last_board is not None else ""
+        cur_stage = getattr(frame, "stage", "") or ""
+        if last_board is not None and last_stage and cur_stage and last_stage == cur_stage:
+            for bslot in getattr(last_board, "slots", ()) or ():
+                unit = getattr(bslot, "unit", None)
+                if unit is not None and getattr(bslot, "index", None) is not None:
+                    unit_by_key[(getattr(bslot, "zone", ""), int(bslot.index))] = {
+                        "unit_name": getattr(unit, "name", "") or "",
+                        "star": getattr(unit, "stars", None),
+                        "equipment": getattr(unit, "equipment", None),
+                        "has_halo": bool(getattr(unit, "has_halo", False)),
+                    }
+        raw_slots = []
+        try:
+            raw_slots = list(frame.slots() if hasattr(frame, "slots") else ()) or list(
+                frame.bench_slots() if hasattr(frame, "bench_slots") else ()
+            )
+        except Exception:
+            raw_slots = []
+        for slot in raw_slots:
+            if not getattr(slot, "occupied", False) or getattr(slot, "index", None) is None:
+                continue
+            key = (getattr(slot, "zone", ""), int(slot.index))
+            try:
+                cached = war._cached_identity(frame, slot) if hasattr(war, "_cached_identity") else None
+                if cached is not None and len(cached) >= 2 and cached[1]:
+                    entry = unit_by_key.setdefault(key, {})
+                    entry["unit_name"] = str(cached[1])
+            except Exception:
+                pass
+            if key in unit_by_key and unit_by_key[key].get("star") is None:
+                try:
+                    star = war._card_stars(frame, slot) if hasattr(war, "_card_stars") else None
+                    if star is not None:
+                        unit_by_key[key]["star"] = star
+                except Exception:
+                    pass
+
+    for item in (*board, *bench):
+        idx = item.get("index")
+        if idx is not None:
+            meta = unit_by_key.get((item.get("zone", ""), int(idx)))
+            if meta:
+                item.update(meta)
+
     if not shop_offers and page_str == "商店" and texts and role_info:
         seen: list[str] = []
         for t in texts:
@@ -193,9 +280,24 @@ def _serialize_frame(frame: Any, *, screenshot_path: str | None = None) -> dict[
             for label, val in re.findall(r"(基础伤害|未完成进度伤害|长线作战|连败保护|[\u4e00-\u9fa5]{2,10})\s*([+-]\d+)", joined):
                 hp_breakdown[label] = int(val)
 
+    orbs: list[str] = []
+    if page_str in ("备战", "备战席已满", "备战席溢出"):
+        try:
+            raw_orbs = list(frame.reward_orbs() if hasattr(frame, "reward_orbs") else ())
+            if not raw_orbs and hasattr(frame, "opening_orbs"):
+                raw_orbs = list(frame.opening_orbs() or ())
+            for orb in raw_orbs:
+                pt = getattr(orb, "point", orb)
+                if isinstance(pt, (tuple, list)) and len(pt) >= 2:
+                    orbs.append(f"{int(pt[0])},{int(pt[1])}")
+        except Exception:
+            pass
+
     warnings: list[str] = []
     if page_str in ("unknown", ""):
         warnings.append("unknown_page")
+    if orbs:
+        warnings.append("orbs_available")
     if page_str in ("备战席已满", "备战席溢出"):
         warnings.append("bench_full")
     if bench:
@@ -236,7 +338,9 @@ def _serialize_frame(frame: Any, *, screenshot_path: str | None = None) -> dict[
         "board": compact_board,
         "bench": compact_bench,
         "shop_offers": shop_offers,
+        "orbs": orbs,
         "warnings": warnings,
+        "ocr_items": ocr_items,
         "ocr_text": texts,
         "screenshot_path": screenshot_path,
     }
@@ -251,6 +355,49 @@ def _event_signature(state: dict[str, Any]) -> tuple[Any, ...]:
         state.get("level"),
         state.get("capacity"),
     )
+
+
+def _build_suggestions(board: Any, orbs: list[str] | tuple[str, ...] = ()) -> dict[str, Any]:
+    if board is None or getattr(board, "lineup", None) is None:
+        return {"available": False, "reason": "board_not_scanned"}
+    from tasks.weekly import currency_wars_strategy as cw_strategy
+
+    sales_out: list[dict[str, Any]] = []
+    if getattr(board, "a820", False):
+        for slot, reason in cw_strategy.a820_preparation_sales(board)[:8]:
+            sales_out.append({
+                "index": slot.index,
+                "name": slot.unit.name if slot.unit else "",
+                "reason": reason,
+            })
+    else:
+        for slot in cw_strategy.off_roster_bench(board)[:8]:
+            sales_out.append({
+                "index": slot.index,
+                "name": slot.unit.name if slot.unit else "",
+                "reason": "off_roster",
+            })
+
+    moves_out: list[dict[str, Any]] = []
+    for src, dst in cw_strategy.deployment(board)[:8]:
+        moves_out.append({
+            "from": f"{src.zone}:{src.index}",
+            "unit": src.unit.name if src.unit else "",
+            "to": f"{dst.zone}:{dst.index}",
+        })
+
+    is_a820 = bool(getattr(board, "a820", False))
+    return {
+        "available": True,
+        "stage": getattr(board, "stage", "") or "",
+        "a820": is_a820,
+        "orbs_count": len(orbs),
+        "sales": sales_out,
+        "moves": moves_out,
+        "should_buy_exp": bool(cw_strategy.should_buy_exp(board, 4)),
+        "interest_reserve": int(cw_strategy.a820_interest_reserve(board)) if is_a820 else 0,
+        "under_pressure": bool(cw_strategy.a820_under_pressure(board)) if is_a820 else False,
+    }
 
 
 class CurrencyWarsBridge:
@@ -268,6 +415,51 @@ class CurrencyWarsBridge:
 
             self._war = CurrencyWars()
         return self._war
+
+    def _ensure_strategy(self, war: Any, strategy_name: str | None = None) -> str:
+        if getattr(war, "lineup", None) is not None and not strategy_name:
+            return str(getattr(war, "active_strategy", "") or "configured")
+        from tasks.weekly import currency_wars_strategy as cw_strategy
+
+        if strategy_name and strategy_name in cw_strategy.LINEUPS:
+            war.lineup = cw_strategy.LINEUPS[strategy_name]
+            war.default_strategy = False
+            return strategy_name
+        if hasattr(war, "_set_strategy_for_mode"):
+            try:
+                war._set_strategy_for_mode("normal")
+            except Exception:
+                pass
+        if getattr(war, "lineup", None) is None:
+            war.lineup = cw_strategy.LINEUPS[cw_strategy.A820_ANAXA]
+            war.default_strategy = False
+            return cw_strategy.A820_ANAXA
+        return str(getattr(war, "active_strategy", "") or cw_strategy.A820_ANAXA)
+
+    def suggest(self, *, scan: bool = False, strategy_name: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            if self._mock_mode:
+                return {"ok": True, "mock": True, "suggestions": {"available": False, "reason": "mock"}}
+            war = self._ensure_war()
+            self._ensure_strategy(war, strategy_name)
+            frame = war._observe() if hasattr(war, "_observe") else getattr(war, "frame", None)
+            board_obj = None
+            page_str = _safe_str(getattr(frame, "page", "")) if frame is not None else ""
+            if scan and frame is not None and page_str in ("备战", "备战席已满", "备战席溢出") and hasattr(war, "_read_board"):
+                try:
+                    frame, board_obj = war._read_board(frame)
+                except Exception:
+                    board_obj = None
+            elif frame is not None:
+                last_board = getattr(war, "last_board", None)
+                if last_board is not None and getattr(last_board, "stage", "") == (getattr(frame, "stage", "") or ""):
+                    board_obj = last_board
+            state = _serialize_frame(frame, war=war, board_obj=board_obj)
+            return {
+                "ok": True,
+                "suggestions": _build_suggestions(board_obj, state.get("orbs") or ()),
+                "state": state,
+            }
 
     def _capture_screenshot(self, save_as: str | None = None) -> str | None:
         if self._mock_mode:
@@ -289,11 +481,23 @@ class CurrencyWarsBridge:
         except Exception:
             return None
 
-    def observe(self, *, screenshot: bool = False, save_as: str | None = None) -> dict[str, Any]:
+    def observe(
+        self,
+        *,
+        screenshot: bool = False,
+        save_as: str | None = None,
+        scan: bool = False,
+    ) -> dict[str, Any]:
         with self._lock:
-            return self._observe_unlocked(screenshot=screenshot, save_as=save_as)
+            return self._observe_unlocked(screenshot=screenshot, save_as=save_as, scan=scan)
 
-    def _observe_unlocked(self, *, screenshot: bool = False, save_as: str | None = None) -> dict[str, Any]:
+    def _observe_unlocked(
+        self,
+        *,
+        screenshot: bool = False,
+        save_as: str | None = None,
+        scan: bool = False,
+    ) -> dict[str, Any]:
         shot = self._capture_screenshot(save_as=save_as) if screenshot else None
         if self._mock_mode:
             state = {
@@ -311,7 +515,23 @@ class CurrencyWarsBridge:
 
         war = self._ensure_war()
         frame = war._observe() if hasattr(war, "_observe") else getattr(war, "frame", None)
-        state = _serialize_frame(frame, screenshot_path=shot)
+        board_obj = None
+        if scan and frame is not None and _safe_str(getattr(frame, "page", "")) in ("备战", "备战席已满", "备战席溢出"):
+            if hasattr(war, "_read_board"):
+                try:
+                    frame, board_obj = war._read_board(frame)
+                except Exception:
+                    board_obj = None
+        state = _serialize_frame(frame, screenshot_path=shot, war=war, board_obj=board_obj)
+        # Auto-capture spotlight UI once when detected so we can verify against spotlights.json
+        if not shot and (
+            state.get("page") == "主角光环"
+            or any("选择一个角色获得主角光环" in t for t in state.get("ocr_text") or [])
+        ):
+            stage_tag = (state.get("stage") or "unknown").replace("/", "-")
+            auto_name = f"spotlight_{stage_tag}_{int(time.time())}.png"
+            state["screenshot_path"] = self._capture_screenshot(save_as=auto_name)
+            state.setdefault("warnings", []).append("spotlight_auto_captured")
         self._last_sig = _event_signature(state)
         return state
 
@@ -391,16 +611,160 @@ class CurrencyWarsBridge:
                 elif action == "collect_orbs":
                     war = self._ensure_war()
                     frame = war._observe()
-                    # Sweep across the right-side crystal orb zone
-                    war._drag(frame, (1450, 420), (1680, 320), page=frame.page)
-                    time.sleep(0.25)
-                    frame = war._observe()
-                    war._drag(frame, (1680, 460), (1450, 360), page=frame.page)
+                    raw_orbs = list(frame.reward_orbs() if hasattr(frame, "reward_orbs") else ())
+                    if not raw_orbs and hasattr(frame, "opening_orbs"):
+                        raw_orbs = list(frame.opening_orbs() or ())
+                    if raw_orbs:
+                        for orb in raw_orbs[:6]:
+                            pt = getattr(orb, "point", orb)
+                            if isinstance(pt, (tuple, list)) and len(pt) >= 2:
+                                x, y = int(pt[0]), int(pt[1])
+                                war._drag(frame, (max(0, x - 35), y), (x + 35, y), page=frame.page)
+                                time.sleep(0.18)
+                                frame = war._observe()
+                    else:
+                        # Fallback sweep across the right-side crystal orb zone
+                        war._drag(frame, (1450, 420), (1680, 320), page=frame.page)
+                        time.sleep(0.25)
+                        frame = war._observe()
+                        war._drag(frame, (1680, 460), (1450, 360), page=frame.page)
                 elif action == "read_hp_breakdown":
                     war = self._ensure_war()
                     frame = war._observe()
                     war._tap(frame, (1040, 680))
                     time.sleep(0.45)
+                elif action == "scan_board":
+                    state = self._observe_unlocked(screenshot=bool(payload.get("screenshot")), scan=True)
+                    return {"ok": True, "action": action, "state": state}
+                elif action == "auto_prep":
+                    war = self._ensure_war()
+                    self._ensure_strategy(war, payload.get("strategy"))
+                    frame = war._observe() if hasattr(war, "_observe") else getattr(war, "frame", None)
+                    page_str = _safe_str(getattr(frame, "page", "")) if frame is not None else ""
+                    if page_str not in ("备战", "备战席已满", "备战席溢出"):
+                        state = _serialize_frame(frame, war=war)
+                        return {
+                            "ok": False,
+                            "action": action,
+                            "error": f"not on prep page: {page_str}",
+                            "state": state,
+                        }
+                    steps: list[str] = []
+                    do_orbs = bool(payload.get("collect_orbs", True))
+                    do_sell = bool(payload.get("sell", True))
+                    max_sales = max(0, min(8, int(payload.get("max_sales", 4))))
+                    do_deploy = bool(payload.get("deploy", True))
+                    max_moves = max(0, min(10, int(payload.get("max_moves", 6))))
+                    do_equip = bool(payload.get("equip", True))
+
+                    # 1. 收晶矿
+                    if do_orbs:
+                        try:
+                            raw_orbs = list(frame.reward_orbs() if hasattr(frame, "reward_orbs") else ())
+                            if not raw_orbs and hasattr(frame, "opening_orbs"):
+                                raw_orbs = list(frame.opening_orbs() or ())
+                            for orb in raw_orbs[:6]:
+                                pt = getattr(orb, "point", orb)
+                                if isinstance(pt, (tuple, list)) and len(pt) >= 2:
+                                    x, y = int(pt[0]), int(pt[1])
+                                    war._drag(frame, (max(0, x - 35), y), (x + 35, y), page=frame.page)
+                                    time.sleep(0.18)
+                                    frame = war._observe()
+                            if raw_orbs:
+                                steps.append(f"collect_orbs:{min(len(raw_orbs), 6)}")
+                        except Exception as exc:
+                            steps.append(f"orbs_error:{type(exc).__name__}")
+
+                    # 2. 扫盘
+                    board = None
+                    if hasattr(war, "_read_board"):
+                        frame, board = war._read_board(frame)
+                    if board is None:
+                        steps.append("scan_board:none")
+                        state = _serialize_frame(frame, war=war)
+                        return {"ok": True, "action": action, "steps": steps, "suggestions": {"available": False, "reason": "board_not_scanned"}, "state": state}
+
+                    from tasks.weekly import currency_wars_strategy as cw_strategy
+
+                    # 3. 卖确定性废牌
+                    if do_sell and max_sales > 0:
+                        for _ in range(max_sales):
+                            if getattr(board, "a820", False):
+                                sale_items = cw_strategy.a820_preparation_sales(board)
+                                slot = sale_items[0][0] if sale_items else None
+                            else:
+                                sale_slots = cw_strategy.off_roster_bench(board)
+                                slot = sale_slots[0] if sale_slots else None
+                            if slot is None:
+                                break
+                            name = slot.unit.name if slot.unit else ""
+                            try:
+                                if hasattr(war, "_sell_reserve"):
+                                    frame = war._sell_reserve(frame, slot, identified=True)
+                                else:
+                                    war._tap(frame, slot.point)
+                                    time.sleep(0.35)
+                                    detail = war._observe()
+                                    war._tap(detail, (1750, 915))
+                                    time.sleep(0.35)
+                                    frame = war._observe()
+                                steps.append(f"sell:{name}@{slot.index}")
+                                if hasattr(war, "_read_board"):
+                                    frame, board = war._read_board(frame)
+                                    if board is None:
+                                        break
+                            except Exception as exc:
+                                steps.append(f"sell_error:{type(exc).__name__}")
+                                break
+
+                    # 4. 部署与错排纠正
+                    if do_deploy and max_moves > 0 and board is not None:
+                        for _ in range(max_moves):
+                            moves = cw_strategy.deployment(board)
+                            if not moves:
+                                break
+                            src, dst = moves[0]
+                            src_name = src.unit.name if src.unit else ""
+                            before_sig = tuple((s.zone, s.index, s.occupied, s.unit.name if s.unit else "") for s in board.slots)
+                            try:
+                                if hasattr(war, "_move"):
+                                    res_move = war._move(frame, board, src, dst)
+                                    if res_move is not None:
+                                        frame = res_move
+                                else:
+                                    war._drag(frame, src.point, dst.point, page=frame.page)
+                                    time.sleep(0.35)
+                                    frame = war._observe()
+                                steps.append(f"move:{src_name}:{src.zone}:{src.index}->{dst.zone}:{dst.index}")
+                                if hasattr(war, "_read_board"):
+                                    frame, new_board = war._read_board(frame)
+                                    if new_board is None:
+                                        break
+                                    board = new_board
+                                    after_sig = tuple((s.zone, s.index, s.occupied, s.unit.name if s.unit else "") for s in board.slots)
+                                    if after_sig == before_sig:
+                                        break
+                            except Exception as exc:
+                                steps.append(f"deploy_error:{type(exc).__name__}")
+                                break
+
+                    # 5. 推荐合装/穿装
+                    if do_equip and board is not None and hasattr(war, "_equip"):
+                        try:
+                            frame = war._equip(frame, board)
+                            steps.append("equip:done")
+                        except Exception as exc:
+                            steps.append(f"equip_error:{type(exc).__name__}")
+
+                    shot = self._capture_screenshot() if bool(payload.get("screenshot")) else None
+                    state = _serialize_frame(frame, screenshot_path=shot, war=war, board_obj=board)
+                    return {
+                        "ok": True,
+                        "action": action,
+                        "steps": steps,
+                        "suggestions": _build_suggestions(board, state.get("orbs") or ()),
+                        "state": state,
+                    }
                 elif action in ("buy_shop", "start_battle"):
                     war = self._ensure_war()
                     frame = war._observe() if hasattr(war, "_observe") else getattr(war, "frame", None)
@@ -448,7 +812,13 @@ def _make_handler(bridge: CurrencyWarsBridge):
                     time.sleep(delay)
                 shot = qs.get("screenshot", ["0"])[0] in ("1", "true", "yes")
                 save_as = qs.get("save_as", [None])[0]
-                self._send_json(200, bridge.observe(screenshot=shot, save_as=save_as))
+                scan = qs.get("scan", ["0"])[0] in ("1", "true", "yes")
+                self._send_json(200, bridge.observe(screenshot=shot, save_as=save_as, scan=scan))
+                return
+            if parsed.path == "/suggest":
+                scan = qs.get("scan", ["0"])[0] in ("1", "true", "yes")
+                strat = qs.get("strategy", [None])[0]
+                self._send_json(200, bridge.suggest(scan=scan, strategy_name=strat))
                 return
             if parsed.path == "/wait_event":
                 timeout = float(qs.get("timeout", ["30"])[0])
