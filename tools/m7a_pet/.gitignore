@@ -1,0 +1,4 @@
+pet_settings.json
+*.json.tmp
+__pycache__/
+*.pyc
